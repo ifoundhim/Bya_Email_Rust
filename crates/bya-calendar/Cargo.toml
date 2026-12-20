@@ -1,0 +1,12 @@
+[package]
+name = "bya-calendar"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description.workspace = true
+
+[dependencies]
+bya-core = { path = "../bya-core" }
+bya-proto = { path = "../bya-proto" }
+serde.workspace = true
+serde_json.workspace = true

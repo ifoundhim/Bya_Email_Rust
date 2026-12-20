@@ -1,0 +1,776 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+//
+// Behaviour modelled on Mozilla Thunderbird's GetNewMessages sync
+// (mailnews service layer) (MPL-2.0); see NOTICE.
+
+//! Get Messages: IMAP (UIDVALIDITY-aware UID map + CONDSTORE flag
+//! sync), POP3 (UIDL-keyed map) and CalDAV, for every account.
+//!
+//! One implementation for `bya sync`, the GUI's "Get Messages"
+//! button and its IDLE-triggered refresh. Each account is synced under
+//! an exclusive lock on `<profile>/sync/<account>.lock`, so a cron'd CLI
+//! sync and the GUI never interleave writes to the same UID map (which
+//! is rewritten whole on save — concurrent writers would lose entries
+//! and re-download messages).
+
+use crate::{AppError, AppResult};
+use bya_core::filters::FilterRule;
+use bya_core::*;
+use bya_proto::{authenticate_imap, authenticate_pop3, connect_imap, connect_pop3};
+use bya_store::{Store, UidMap};
+use std::collections::{HashMap, HashSet};
+use std::fs::{File, OpenOptions, TryLockError};
+use std::path::Path;
+
+/// When CalDAV runs as part of a sync.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CalendarSync {
+    /// Mail only.
+    #[default]
+    Off,
+    /// Accounts whose IMAP uses OAuth (Google); failures are reported
+    /// as a [`SyncEvent::Calendar`] error and do not abort the sync.
+    OAuthAccounts,
+    /// Every selected account; the first failure aborts the sync.
+    Required,
+}
+
+#[derive(Clone, Debug)]
+pub struct SyncOptions {
+    /// Sync mail at all (false = calendar only).
+    pub mail: bool,
+    /// User explicitly asked for IMAP (suppresses the POP3 fallback).
+    pub explicit_imap: bool,
+    /// User explicitly asked for POP3 (skips IMAP, forces POP3).
+    pub explicit_pop3: bool,
+    pub calendar: CalendarSync,
+    /// POP3: DELE each message after it is stored locally.
+    pub delete_from_server: bool,
+}
+
+impl Default for SyncOptions {
+    fn default() -> Self {
+        SyncOptions {
+            mail: true,
+            explicit_imap: false,
+            explicit_pop3: false,
+            calendar: CalendarSync::Off,
+            delete_from_server: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MailProtocol {
+    Imap,
+    Pop3,
+}
+
+impl std::fmt::Display for MailProtocol {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            MailProtocol::Imap => "IMAP",
+            MailProtocol::Pop3 => "POP3",
+        })
+    }
+}
+
+/// Progress, emitted as each account/protocol finishes. `Display`
+/// renders the human status line both frontends show.
+#[derive(Clone, Debug)]
+pub enum SyncEvent {
+    Mail {
+        account: String,
+        protocol: MailProtocol,
+        new: usize,
+        junk: usize,
+        /// New messages a filter rule matched (moved, flagged, …).
+        filtered: usize,
+    },
+    Calendar {
+        account: String,
+        result: Result<usize, String>,
+    },
+}
+
+impl std::fmt::Display for SyncEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SyncEvent::Mail {
+                account,
+                protocol,
+                new,
+                junk,
+                filtered,
+            } => {
+                write!(f, "{} sync {}: {} new messages", protocol, account, new)?;
+                match (*filtered, *junk) {
+                    (0, 0) => {}
+                    (0, j) => write!(f, " ({} to Junk)", j)?,
+                    (n, 0) => write!(f, " ({} filtered)", n)?,
+                    (n, j) => write!(f, " ({} filtered, {} to Junk)", n, j)?,
+                }
+                Ok(())
+            }
+            SyncEvent::Calendar {
+                account,
+                result: Ok(n),
+            } => write!(f, "CalDAV {}: {} calendar change(s) applied", account, n),
+            SyncEvent::Calendar {
+                account,
+                result: Err(e),
+            } => write!(f, "CalDAV {}: {}", account, e),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SyncTotals {
+    pub new: usize,
+    pub junk: usize,
+    pub filtered: usize,
+}
+
+/// Exclusive per-account sync lock; released on drop (or process exit).
+pub(crate) struct AccountLock(#[allow(dead_code)] File);
+
+pub(crate) fn lock_account(profile_dir: &Path, account_id: &str) -> AppResult<AccountLock> {
+    let dir = profile_dir.join("sync");
+    std::fs::create_dir_all(&dir)?;
+    let f = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(dir.join(format!("{}.lock", account_id)))?;
+    match f.try_lock() {
+        Ok(()) => Ok(AccountLock(f)),
+        Err(TryLockError::WouldBlock) => Err(AppError::Locked(format!(
+            "account {} is already being synced by another Bya Mail process",
+            account_id
+        ))),
+        Err(TryLockError::Error(e)) => Err(AppError::Io(e)),
+    }
+}
+
+/// Sync `accounts` (normally `profile.accounts`, or one selected
+/// account). Stops at the first failing account; `on_event` has
+/// already seen everything that succeeded before it.
+pub fn sync_accounts(
+    store: &Store,
+    profile_dir: &Path,
+    accounts: &[Account],
+    opts: &SyncOptions,
+    on_event: &mut dyn FnMut(&SyncEvent),
+) -> AppResult<SyncTotals> {
+    let junk_filter = SpamFilter::load(profile_dir);
+    let whitelist = AddressBook::load(profile_dir);
+    let junk = junk_filter_enabled(profile_dir).then_some((&junk_filter, &whitelist));
+    let rules = bya_core::filters::load_filters(profile_dir);
+    let mut totals = SyncTotals::default();
+    for acc in accounts {
+        let _lock = lock_account(profile_dir, &acc.id)?;
+        let mut mail = |protocol: MailProtocol, c: NewMail| {
+            totals.new += c.new;
+            totals.junk += c.junk;
+            totals.filtered += c.filtered;
+            on_event(&SyncEvent::Mail {
+                account: acc.id.clone(),
+                protocol,
+                new: c.new,
+                junk: c.junk,
+                filtered: c.filtered,
+            });
+        };
+        if opts.mail && !opts.explicit_pop3 {
+            if let Some(cfg) = &acc.imap {
+                let r = sync_imap(store, profile_dir, acc, cfg, junk, &rules)
+                    .map_err(|e| context("IMAP", &acc.id, e))?;
+                mail(MailProtocol::Imap, r);
+            }
+        }
+        // POP3 only as fallback when IMAP isn't configured (or POP3 was
+        // asked for explicitly): both deliver the same mailbox, so
+        // syncing both duplicates Inbox. See Account::should_sync_pop3.
+        if opts.mail && acc.should_sync_pop3(opts.explicit_imap, opts.explicit_pop3) {
+            if let Some(cfg) = &acc.pop3 {
+                let r = sync_pop3(
+                    store,
+                    profile_dir,
+                    acc,
+                    cfg,
+                    junk,
+                    &rules,
+                    opts.delete_from_server,
+                )
+                .map_err(|e| context("POP3", &acc.id, e))?;
+                mail(MailProtocol::Pop3, r);
+            }
+        }
+        let calendar = match opts.calendar {
+            CalendarSync::Off => false,
+            // Google CalDAV only: Microsoft 365 has no CalDAV (Graph would be
+            // needed), so Microsoft-signed-in accounts skip calendar sync.
+            CalendarSync::OAuthAccounts => acc
+                .imap
+                .as_ref()
+                .and_then(|c| c.oauth.as_ref())
+                .is_some_and(|o| o.provider.is_google()),
+            CalendarSync::Required => true,
+        };
+        if calendar {
+            let result = bya_calendar::sync::sync_account(profile_dir, acc);
+            if opts.calendar == CalendarSync::Required {
+                if let Err(e) = &result {
+                    return Err(AppError::Msg(format!(
+                        "CalDAV sync {} failed: {}",
+                        acc.id, e
+                    )));
+                }
+            }
+            on_event(&SyncEvent::Calendar {
+                account: acc.id.clone(),
+                result,
+            });
+        }
+    }
+    // Drop journaled message ops whose key is now known to no
+    // account and no longer present locally (POP3/local-only
+    // messages, ops superseded before any IMAP sync).
+    if !store.journal_ops().is_empty() {
+        let mut known: HashSet<String> = HashSet::new();
+        if let Ok(folders) = store.list_folders() {
+            for f in &folders {
+                if let Ok(m) = store.flags_by_key(f) {
+                    known.extend(m.into_keys());
+                }
+            }
+        }
+        for acc in accounts {
+            if acc.imap.is_some() {
+                let m = UidMap::load(
+                    &profile_dir
+                        .join("sync")
+                        .join(format!("{}-imap.json", acc.id)),
+                );
+                known.extend(m.entries.into_values());
+            }
+        }
+        bya_store::condstore::prune_journal(store, &known);
+    }
+    Ok(totals)
+}
+
+fn context(kind: &str, account: &str, e: AppError) -> AppError {
+    match e {
+        AppError::Locked(_) => e,
+        e => AppError::Msg(format!("{} sync {} failed: {}", kind, account, e)),
+    }
+}
+
+fn require_password(cfg: &ServerConfig, kind: &str, acct: &str) -> AppResult<()> {
+    if cfg.oauth.is_some() || cfg.password().is_some() {
+        return Ok(());
+    }
+    Err(AppError::Msg(format!(
+        "{} password for account {} unavailable: set the env var named by password_env (--password-env)",
+        kind, acct
+    )))
+}
+
+type Junk<'a> = Option<(&'a SpamFilter, &'a AddressBook)>;
+
+/// Per-protocol counts of newly downloaded mail.
+#[derive(Clone, Copy, Debug, Default)]
+struct NewMail {
+    new: usize,
+    junk: usize,
+    filtered: usize,
+}
+
+/// New-mail pipeline for one just-stored message (Thunderbird order:
+/// message filters first, then junk classification of whatever is
+/// still in the Inbox). Only Inbox mail is filtered or classified.
+fn process_new_message(
+    store: &Store,
+    account: &str,
+    junk: Junk,
+    rules: &[FilterRule],
+    folder: &str,
+    key: &str,
+    counts: &mut NewMail,
+) {
+    counts.new += 1;
+    if special_folder(folder) != Some(SpecialFolder::Inbox) {
+        return;
+    }
+    if let Ok((plan, dest)) = store.apply_filters(rules, Some(account), folder, key, false) {
+        if !plan.is_empty() {
+            counts.filtered += 1;
+        }
+        if !dest.eq_ignore_ascii_case(folder) {
+            return;
+        }
+    }
+    if let Some((filter, whitelist)) = junk {
+        if store
+            .classify_new_message(filter, whitelist, folder, key)
+            .unwrap_or(false)
+        {
+            counts.junk += 1;
+        }
+    }
+}
+
+/// Drop UID-map entries under `prefix` (`<remote>#<uidvalidity>#`)
+/// whose UID is not in `present`, removing the local copy unless
+/// another entry still maps to it. Local only: nothing is journaled.
+/// Returns the number of entries dropped.
+fn remove_vanished(
+    store: &Store,
+    remote: &str,
+    prefix: &str,
+    present: &[u32],
+    uidmap: &mut UidMap,
+    state: &mut bya_store::condstore::CondstoreState,
+    local_locations: &mut HashMap<String, (String, Flags)>,
+) -> usize {
+    let present: HashSet<u32> = present.iter().copied().collect();
+    let gone: Vec<(String, u32)> = uidmap
+        .entries
+        .keys()
+        .filter_map(|k| {
+            let uid = k.strip_prefix(prefix)?.parse::<u32>().ok()?;
+            (!present.contains(&uid)).then(|| (k.clone(), uid))
+        })
+        .collect();
+    for (entry, uid) in &gone {
+        state.forget(remote, *uid);
+        let Some(key) = uidmap.entries.remove(entry) else {
+            continue;
+        };
+        if uidmap.entries.values().any(|v| *v == key) {
+            continue;
+        }
+        if let Some((folder, _)) = local_locations.remove(&key) {
+            let _ = store.expunge_message_local(&folder, &key);
+        }
+    }
+    gone.len()
+}
+
+fn sync_imap(
+    store: &Store,
+    profile_dir: &Path,
+    acc: &Account,
+    cfg: &ServerConfig,
+    junk: Junk,
+    rules: &[FilterRule],
+) -> AppResult<NewMail> {
+    require_password(cfg, "IMAP", &acc.id)?;
+    let mut client = connect_imap(cfg)?;
+    authenticate_imap(&mut client, cfg, profile_dir)?;
+    let caps = client.capabilities().unwrap_or_default();
+    let mut remote = client.list_folders_detailed()?;
+    let map_path = profile_dir
+        .join("sync")
+        .join(format!("{}-imap.json", acc.id));
+    let mut uidmap = UidMap::load(&map_path);
+    let cond_path = profile_dir
+        .join("sync")
+        .join(format!("{}-condstore.json", acc.id));
+    let mut cond_state = bya_store::condstore::CondstoreState::load(&cond_path);
+    // Replay journaled folder CREATE/DELETE ops first, then refresh
+    // the folder list so this same sync sees the results.
+    {
+        let names: Vec<String> = remote.iter().map(|(n, _)| n.clone()).collect();
+        if bya_store::condstore::execute_folder_ops(
+            store,
+            &mut client,
+            &names,
+            &mut uidmap,
+            &mut cond_state,
+            Some(&acc.id),
+        ) > 0
+        {
+            remote = client.list_folders_detailed()?;
+        }
+    }
+    let remote_names: Vec<String> = remote.iter().map(|(n, _)| n.clone()).collect();
+    // Current local folder of every message (filename scan), for
+    // resolving journaled moves to their present location.
+    let mut local_locations: HashMap<String, (String, Flags)> = HashMap::new();
+    for f in store.list_folders().unwrap_or_default() {
+        if let Ok(m) = store.flags_by_key(&f) {
+            for (k, fl) in m {
+                local_locations.insert(k, (f.clone(), fl));
+            }
+        }
+    }
+    let mut counts = NewMail::default();
+    // Remote → local folder names (special-use folders become the
+    // local Sent/Drafts/Trash/Junk/Archive; see map_remote_folders).
+    let local_names: HashMap<String, String> = map_remote_folders(&remote).into_iter().collect();
+    for (rf, flags) in &remote {
+        if folder_excluded(rf, &acc.sync_exclude_folders) {
+            continue;
+        }
+        if flags.to_ascii_lowercase().contains("\\noselect") {
+            continue;
+        }
+        let base_local = local_names
+            .get(rf)
+            .cloned()
+            .unwrap_or_else(|| local_folder_for_remote(rf));
+        let local = scoped_folder(&acc.id, &base_local);
+        if !store.folder_exists(&local) {
+            store.create_folder(&local)?;
+        }
+        let info = match client.select(rf) {
+            Ok(info) => info,
+            Err(e) if e.to_string().contains("NONEXISTENT") => continue,
+            Err(e) => return Err(e.into()),
+        };
+        let prefix = format!("{}#{}#", rf, info.uidvalidity.unwrap_or(0));
+        // Invalidate stale-UIDVALIDITY entries for this folder.
+        let folder_prefix = format!("{}#", rf);
+        uidmap
+            .entries
+            .retain(|k, _| !k.starts_with(&folder_prefix) || k.starts_with(&prefix));
+        let mut uids = client.search_uids("ALL")?;
+        // Replay journaled move/delete ops sourced from this folder
+        // before anything reads the folder's UIDs again (a moved-out
+        // UID would otherwise look "missing" and be re-downloaded).
+        if info.read_write {
+            let executed = bya_store::condstore::execute_message_ops(
+                store,
+                &mut client,
+                &caps,
+                &remote_names,
+                rf,
+                &mut uidmap,
+                &mut cond_state,
+                &mut local_locations,
+            );
+            if executed > 0 {
+                uids = client.search_uids("ALL")?;
+            }
+        }
+        // Push local flag changes (e.g. read/star in the GUI) before
+        // pulling server changes, so the pull cannot clobber a
+        // not-yet-uploaded local toggle. Best-effort, like the pull.
+        if info.read_write {
+            let _ = bya_store::condstore::push_folder_flags(
+                store,
+                &mut client,
+                rf,
+                &local,
+                &uidmap,
+                &mut cond_state,
+                info.uidvalidity.unwrap_or(0),
+                &uids,
+            );
+            // Tags travel as IMAP keywords, diffed the same way.
+            let _ = bya_store::condstore::push_folder_keywords(
+                store,
+                &mut client,
+                rf,
+                &local,
+                &uidmap,
+                &mut cond_state,
+                &info,
+                &uids,
+            );
+        }
+        let _ = bya_store::condstore::sync_folder(
+            store,
+            &mut client,
+            rf,
+            &local,
+            &mut uidmap,
+            &mut cond_state,
+            &uids,
+            &caps,
+        );
+        // Server-side removals: UIDs this folder is known to hold
+        // locally that the server no longer lists (deleted or moved by
+        // another client, or a stale mapping) lose their local copy.
+        // CONDSTORE only covers UIDs it has modseqs for, and servers
+        // without CONDSTORE had no removal detection at all. Skipped
+        // when the server lists no UIDs for a non-empty folder.
+        if !(uids.is_empty() && info.exists > 0) {
+            remove_vanished(
+                store,
+                rf,
+                &prefix,
+                &uids,
+                &mut uidmap,
+                &mut cond_state,
+                &mut local_locations,
+            );
+        }
+        let mut probe = prefix.clone();
+        let mut missing: Vec<u32> = Vec::new();
+        for u in uids {
+            probe.truncate(prefix.len());
+            use std::fmt::Write as _;
+            let _ = write!(probe, "{}", u);
+            if !uidmap.entries.contains_key(&probe) {
+                missing.push(u);
+            }
+        }
+        // Size prefetch (no literals), then byte-bounded batches
+        // (≤8 MiB; oversized messages alone) fetched one literal at a
+        // time straight into Maildir tmp/.
+        let sizes: std::collections::HashMap<u32, u64> = client
+            .fetch_uids(&missing, "(UID FLAGS RFC822.SIZE)")?
+            .iter()
+            .filter_map(|m| m.uid.map(|u| (u, m.size.unwrap_or(0))))
+            .collect();
+        for batch in bya_proto::batches_by_bytes(
+            &missing,
+            |u| sizes.get(&u).copied().unwrap_or(0),
+            8 * 1024 * 1024,
+        ) {
+            let rf_key = rf.to_string();
+            let uv = info.uidvalidity.unwrap_or(0);
+            client.fetch_uids_each(
+                &batch,
+                "(UID FLAGS INTERNALDATE BODY.PEEK[])",
+                |meta, reader| {
+                    let Some(uid) = meta.uid else { return Ok(()) };
+                    let key = store
+                        .add_message_reader(&local, reader, meta.flags)
+                        .map_err(|e| bya_proto::ProtoError::Protocol(e.to_string()))?;
+                    // Server keywords become tags before filters run, so
+                    // filter conditions and actions see them.
+                    let kws = bya_core::tags::tag_keywords(
+                        meta.keywords.iter().map(|k| k.as_str()),
+                    );
+                    if !kws.is_empty() {
+                        let _ = store.set_tags(&key, &kws);
+                    }
+                    process_new_message(store, &acc.id, junk, rules, &local, &key, &mut counts);
+                    // The flags just downloaded are the baseline a
+                    // later local toggle is diffed against.
+                    cond_state.record_flags(&rf_key, uv, uid, meta.flags);
+                    cond_state.record_keywords(&rf_key, uv, uid, &kws);
+                    uidmap.entries.insert(format!("{}{}", prefix, uid), key);
+                    Ok(())
+                },
+            )?;
+        }
+        // Persist progress per folder so a later failure cannot force a
+        // re-download of everything already synced.
+        uidmap.save(&map_path)?;
+        let _ = cond_state.save(&cond_path);
+    }
+    uidmap.save(&map_path)?;
+    let _ = client.logout();
+    Ok(counts)
+}
+
+fn sync_pop3(
+    store: &Store,
+    profile_dir: &Path,
+    acc: &Account,
+    cfg: &ServerConfig,
+    junk: Junk,
+    rules: &[FilterRule],
+    delete_from_server: bool,
+) -> AppResult<NewMail> {
+    require_password(cfg, "POP3", &acc.id)?;
+    let inbox = scoped_folder(&acc.id, FOLDER_INBOX);
+    if !store.folder_exists(&inbox) {
+        store.create_folder(&inbox)?;
+    }
+    let map_path = profile_dir
+        .join("sync")
+        .join(format!("{}-pop3.json", acc.id));
+    let mut uidmap = UidMap::load(&map_path);
+    let mut client = connect_pop3(cfg)?;
+    authenticate_pop3(&mut client, cfg, profile_dir)?;
+    let uidls = client.uidl()?;
+    let mut counts = NewMail::default();
+    for (num, uidl) in &uidls {
+        if uidmap.entries.contains_key(uidl) {
+            continue;
+        }
+        let raw = client.retr(*num)?;
+        let key = store.add_message(&inbox, &raw, Flags::default())?;
+        process_new_message(store, &acc.id, junk, rules, &inbox, &key, &mut counts);
+        uidmap.entries.insert(uidl.clone(), key);
+        if delete_from_server {
+            let _ = client.dele(*num);
+        }
+    }
+    uidmap.save(&map_path)?;
+    let _ = client.quit();
+    Ok(counts)
+}
+
+/// Background IMAP IDLE watcher (INBOX only): blocks in IDLE per
+/// account; on any notification, signals the caller (which runs a
+/// normal sync) and re-IDLEs. Exits when the receiver is dropped or the
+/// profile snapshot has no IMAP accounts. Accounts added after the
+/// watcher starts are picked up when it is restarted.
+pub fn watch_imap(profile_dir: &Path, profile: &Profile, tx: std::sync::mpsc::Sender<()>) {
+    let accounts: Vec<Account> = profile
+        .accounts
+        .iter()
+        .filter(|a| a.imap.is_some())
+        .cloned()
+        .collect();
+    if accounts.is_empty() {
+        return;
+    }
+    'outer: loop {
+        for acc in &accounts {
+            let Some(cfg) = &acc.imap else { continue };
+            let Ok(mut client) = connect_imap(cfg) else {
+                continue;
+            };
+            if authenticate_imap(&mut client, cfg, profile_dir).is_err() {
+                continue;
+            }
+            let caps = client.capabilities().unwrap_or_default();
+            if !caps.iter().any(|c| c.eq_ignore_ascii_case("IDLE")) {
+                continue;
+            }
+            if client.select("INBOX").is_err() {
+                continue;
+            }
+            match client.idle(std::time::Duration::from_secs(25 * 60)) {
+                Ok(lines) if !lines.is_empty() => {
+                    let _ = client.logout();
+                    if tx.send(()).is_err() {
+                        return;
+                    }
+                    continue 'outer;
+                }
+                _ => {
+                    let _ = client.logout();
+                }
+            }
+        }
+        // Nothing notified (timeouts / unreachable / no IDLE support):
+        // back off instead of busy-looping reconnects.
+        std::thread::sleep(std::time::Duration::from_secs(30));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vanished_uids_drop_mapping_and_local_copy() {
+        let root = std::env::temp_dir().join(format!("bya-app-vanish-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = Store::new(&root);
+        store.init().unwrap();
+        let raw = |s: &str| format!("From: a@x\r\nSubject: {}\r\n\r\nbody\r\n", s).into_bytes();
+        let kept = store
+            .add_message("Trash", &raw("kept"), Flags::default())
+            .unwrap();
+        let stale = store
+            .add_message("Trash", &raw("stale"), Flags::default())
+            .unwrap();
+        let shared = store
+            .add_message("Trash", &raw("shared"), Flags::default())
+            .unwrap();
+        let mut uidmap = UidMap::default();
+        uidmap
+            .entries
+            .insert("[Gmail]/Trash#2#10".into(), kept.clone());
+        // A wrong (source) UID recorded by the old COPYUID parsing.
+        uidmap
+            .entries
+            .insert("[Gmail]/Trash#2#830".into(), stale.clone());
+        // Gone here, but the same local message is still mapped elsewhere.
+        uidmap
+            .entries
+            .insert("[Gmail]/Trash#2#831".into(), shared.clone());
+        uidmap
+            .entries
+            .insert("[Gmail]/Trash#2#11".into(), shared.clone());
+        uidmap.entries.insert("INBOX#1#830".into(), "other".into());
+        let mut locations: HashMap<String, (String, Flags)> = HashMap::new();
+        for k in [&kept, &stale, &shared] {
+            locations.insert(k.clone(), ("Trash".into(), Flags::default()));
+        }
+        let mut state = bya_store::condstore::CondstoreState::default();
+        let n = remove_vanished(
+            &store,
+            "[Gmail]/Trash",
+            "[Gmail]/Trash#2#",
+            &[10, 11],
+            &mut uidmap,
+            &mut state,
+            &mut locations,
+        );
+        assert_eq!(n, 2);
+        assert!(!uidmap.entries.contains_key("[Gmail]/Trash#2#830"));
+        assert!(
+            uidmap.entries.contains_key("INBOX#1#830"),
+            "other folders untouched"
+        );
+        let left: Vec<String> = store
+            .list_messages("Trash")
+            .unwrap()
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        assert!(left.contains(&kept) && left.contains(&shared) && !left.contains(&stale));
+        assert!(
+            store.journal_ops().is_empty(),
+            "local-only: nothing journaled"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn account_lock_is_exclusive_and_released_on_drop() {
+        let dir = std::env::temp_dir().join(format!("bya-app-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let first = lock_account(&dir, "acct").expect("first lock");
+        match lock_account(&dir, "acct") {
+            Err(AppError::Locked(_)) => {}
+            other => panic!("second lock should be refused, got {:?}", other.map(|_| ())),
+        }
+        // Other accounts are independent.
+        let _other = lock_account(&dir, "other").expect("independent account");
+        drop(first);
+        lock_account(&dir, "acct").expect("re-lock after release");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn event_lines_match_cli_output() {
+        let e = SyncEvent::Mail {
+            account: "a".into(),
+            protocol: MailProtocol::Imap,
+            new: 3,
+            junk: 1,
+            filtered: 0,
+        };
+        assert_eq!(e.to_string(), "IMAP sync a: 3 new messages (1 to Junk)");
+        let e = SyncEvent::Mail {
+            account: "a".into(),
+            protocol: MailProtocol::Pop3,
+            new: 3,
+            junk: 1,
+            filtered: 2,
+        };
+        assert_eq!(
+            e.to_string(),
+            "POP3 sync a: 3 new messages (2 filtered, 1 to Junk)"
+        );
+        let e = SyncEvent::Calendar {
+            account: "a".into(),
+            result: Ok(2),
+        };
+        assert_eq!(e.to_string(), "CalDAV a: 2 calendar change(s) applied");
+    }
+}

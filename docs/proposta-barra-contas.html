@@ -1,0 +1,504 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { width: 1600px; height: 1000px; overflow: hidden; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", Arial, sans-serif;
+    background: #0f1116; color: #e6e9ef; -webkit-font-smoothing: antialiased;
+  }
+  .titlebar {
+    height: 36px; background: #151820; border-bottom: 1px solid #262b36;
+    display: flex; align-items: center; position: relative; padding: 0 14px;
+  }
+  .traffic { display: flex; gap: 7px; }
+  .traffic span { width: 11px; height: 11px; border-radius: 50%; display: block; }
+  .traffic span:nth-child(1) { background: #ff5f57; }
+  .traffic span:nth-child(2) { background: #febc2e; }
+  .traffic span:nth-child(3) { background: #28c840; }
+  .titlebar .title {
+    position: absolute; left: 0; right: 0; text-align: center;
+    font-size: 12.5px; font-weight: 600; color: #aeb6c6; letter-spacing: .1px;
+  }
+  .main { height: 904px; display: flex; }
+
+  /* left rail */
+  .rail {
+    width: 64px; flex: none; background: #141821; border-right: 1px solid #242a36;
+    display: flex; flex-direction: column; align-items: center; padding: 14px 0 12px;
+  }
+  .logo {
+    width: 34px; height: 34px; border-radius: 10px;
+    background: linear-gradient(135deg, #38bdf8 0%, #2563eb 55%, #7c3aed 100%);
+    display: flex; align-items: center; justify-content: center;
+    font-weight: 800; font-size: 16px; color: white; margin-bottom: 20px;
+    box-shadow: 0 2px 8px rgba(37,99,235,.35);
+  }
+  .rail-item {
+    width: 48px; height: 52px; border-radius: 10px; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; gap: 4px; color: #8d97aa;
+    font-size: 9px; margin-bottom: 6px; position: relative;
+  }
+  .rail-item.active { background: #1c2638; color: #7dd3fc; }
+  .rail-item svg { width: 19px; height: 19px; }
+  .rail-badge {
+    position: absolute; top: 4px; right: 4px; background: #3b82f6; color: white;
+    font-size: 8px; font-weight: 700; min-width: 14px; height: 14px; border-radius: 7px;
+    display: flex; align-items: center; justify-content: center; padding: 0 3px;
+  }
+  .rail-spacer { flex: 1; }
+
+  /* accounts sidebar */
+  .sidebar {
+    width: 340px; flex: none; background: #12151d; border-right: 1px solid #242a36;
+    display: flex; flex-direction: column; overflow: hidden; position: relative;
+  }
+  .sidebar-top { padding: 14px 14px 8px; }
+  .new-msg {
+    height: 38px; border-radius: 10px; background: linear-gradient(180deg, #3b82f6, #2563eb);
+    color: white; font-weight: 600; font-size: 13.5px; display: flex; align-items: center;
+    justify-content: center; gap: 8px; box-shadow: 0 2px 8px rgba(37,99,235,.25);
+  }
+  .section-label {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 10px 18px 7px; font-size: 10.5px; font-weight: 700; letter-spacing: 1.1px;
+    color: #7c879b; position: relative;
+  }
+  .accounts-scroll { overflow: hidden; padding: 0 8px 10px; }
+  .account { margin-bottom: 6px; }
+  .account-header {
+    height: 38px; display: flex; align-items: center; gap: 8px; padding: 0 8px;
+    border-radius: 8px; position: relative;
+  }
+  .account.active > .account-header { background: #172235; }
+  .chev { width: 12px; color: #8893a7; flex: none; display: flex; }
+  .chev svg { width: 11px; height: 11px; }
+  .acct-avatar {
+    width: 23px; height: 23px; border-radius: 6px; flex: none;
+    display: flex; align-items: center; justify-content: center;
+    color: white; font-size: 10px; font-weight: 800;
+  }
+  .acct-name { font-size: 13.5px; font-weight: 700; color: #edf1f8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .account-sub { font-size: 10.5px; color: #8b96aa; margin-top: 1px; }
+  .folder {
+    height: 31px; display: flex; align-items: center; gap: 9px; margin-left: 26px;
+    padding: 0 9px 0 10px; border-radius: 7px; color: #c3cbd9; font-size: 13px; position: relative;
+  }
+  .folder svg { width: 14px; height: 14px; color: #8f9bb0; flex: none; }
+  .folder .label { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .folder.selected {
+    background: linear-gradient(90deg, rgba(56,189,248,.18), rgba(37,99,235,.13));
+    color: #8fdcff; font-weight: 600; border: 1px solid rgba(56,189,248,.28);
+  }
+  .folder.selected svg { color: #7dd3fc; }
+  .folder .count {
+    font-size: 10.5px; font-weight: 700; color: #a7b4c8; background: #222938;
+    border-radius: 9px; padding: 2px 7px; min-width: 22px; text-align: center;
+  }
+  .folder.selected .count, .folder .count.unread { background: #2563eb; color: #fff; }
+  .acct-divider { height: 1px; background: #232936; margin: 5px 8px 6px; }
+  .callout {
+    width: 21px; height: 21px; border-radius: 50%;
+    background: #ff9f43; color: #1b1205; font-size: 11.5px; font-weight: 800;
+    display: inline-flex; align-items: center; justify-content: center;
+    box-shadow: 0 0 0 3px rgba(255,159,67,.2); z-index: 5; flex: none;
+  }
+
+  /* right column: list on top, reading pane below */
+  .content { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+  .list-pane {
+    height: 405px; flex: none; background: #10131a; border-bottom: 1px solid #2b3342;
+    display: flex; flex-direction: column; position: relative; overflow: hidden;
+  }
+  .list-head {
+    padding: 12px 18px 9px; display: flex; align-items: center; gap: 12px;
+    border-bottom: 1px solid #222834; flex: none;
+  }
+  .list-head-left { min-width: 0; flex: 1; }
+  .breadcrumb { display: flex; align-items: center; gap: 7px; font-size: 12px; color: #8c97aa; margin-bottom: 4px; }
+  .breadcrumb .proj { color: #d6dde9; font-weight: 700; }
+  .breadcrumb svg { width: 10px; height: 10px; color: #69758a; }
+  .list-title-row { display: flex; align-items: baseline; gap: 12px; }
+  .list-title { font-size: 21px; font-weight: 800; letter-spacing: -.2px; color: #f2f5fa; }
+  .list-count { font-size: 12px; color: #8e99ad; }
+  .only-this {
+    display: inline-flex; align-items: center; gap: 6px; font-size: 10.5px; font-weight: 600;
+    color: #7dd3fc; background: rgba(56,189,248,.11); border: 1px solid rgba(56,189,248,.25);
+    border-radius: 999px; padding: 4px 10px; white-space: nowrap;
+  }
+  .only-this .callout { width: 17px; height: 17px; font-size: 10px; box-shadow: none; margin-left: 2px; }
+  .search-box {
+    width: 300px; height: 32px; border-radius: 8px; background: #171c26; border: 1px solid #293140;
+    display: flex; align-items: center; gap: 8px; padding: 0 10px; color: #7f8a9e; font-size: 12.5px;
+  }
+  .search-box svg { width: 14px; height: 14px; }
+  .chip { height: 32px; border-radius: 8px; padding: 0 10px; display: flex; align-items: center; font-size: 11.5px; font-weight: 600; color: #9ba7bb; background: #171c26; border: 1px solid #293140; }
+  .table-head {
+    height: 30px; display: flex; align-items: center; gap: 0; padding: 0 18px 0 12px;
+    border-bottom: 1px solid #1e2430; background: #121620; flex: none;
+    font-size: 10px; font-weight: 700; letter-spacing: .7px; color: #7c879b; text-transform: uppercase;
+  }
+  .col-star { width: 28px; flex: none; }
+  .col-subject { flex: 1; min-width: 0; padding-left: 8px; }
+  .col-from { width: 250px; flex: none; padding-left: 12px; }
+  .col-date { width: 150px; flex: none; text-align: right; }
+  .rows { flex: 1; overflow: hidden; }
+  .row {
+    height: 43px; display: flex; align-items: center; padding: 0 18px 0 12px;
+    border-bottom: 1px solid #1a202a; position: relative;
+  }
+  .row.selected { background: linear-gradient(90deg, #1d3b5c, #182c46); border-left: 3px solid #38bdf8; padding-left: 9px; }
+  .row .star { width: 28px; flex: none; color: #5d687b; display: flex; align-items: center; }
+  .row .star svg { width: 14px; height: 14px; }
+  .row.selected .star { color: #fbbf24; }
+  .row-subject { flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px; padding-left: 8px; }
+  .unread-dot { width: 6px; height: 6px; border-radius: 50%; background: #38bdf8; flex: none; }
+  .subj-text { font-size: 12.5px; font-weight: 600; color: #dbe2ee; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .row.selected .subj-text { color: #f2f7ff; }
+  .row.unread .subj-text { color: #f2f6fc; font-weight: 800; }
+  .row-from { width: 250px; flex: none; padding-left: 12px; font-size: 12px; color: #98a4b8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .row-date { width: 150px; flex: none; text-align: right; font-size: 11px; color: #8c98ac; white-space: nowrap; }
+
+  /* reading pane below, full width */
+  .reader { flex: 1; min-height: 0; background: #0e1117; display: flex; flex-direction: column; overflow: hidden; position: relative; }
+  .reader-top {
+    height: 58px; border-bottom: 1px solid #222834; display: flex; align-items: center;
+    justify-content: space-between; padding: 0 22px; flex: none; gap: 16px;
+  }
+  .reader-subject-wrap { display: flex; align-items: center; gap: 10px; min-width: 0; }
+  .subject-main { font-size: 17px; font-weight: 800; color: #f2f5fa; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .acct-pill {
+    display: inline-flex; align-items: center; gap: 6px; border-radius: 999px;
+    padding: 4px 10px; font-size: 10.5px; font-weight: 700; color: #f7c58f;
+    background: rgba(255,159,67,.12); border: 1px solid rgba(255,159,67,.32); white-space: nowrap;
+  }
+  .acct-pill .dot { width: 6px; height: 6px; border-radius: 50%; background: #38bdf8; }
+  .reader-actions { display: flex; gap: 8px; color: #98a4b8; flex: none; }
+  .reader-actions .ico { width: 30px; height: 30px; border-radius: 7px; background: #171c26; border: 1px solid #2a3241; display: flex; align-items: center; justify-content: center; }
+  .reader-actions svg { width: 14px; height: 14px; }
+  .mail-header { padding: 14px 26px 12px; border-bottom: 1px solid #202633; flex: none; }
+  .mail-from { display: flex; gap: 12px; align-items: center; }
+  .mail-avatar { width: 36px; height: 36px; border-radius: 50%; background: #f4c7a1; color: #42240f; display: flex; align-items: center; justify-content: center; font-size: 13px; font-weight: 800; flex: none; }
+  .from-name { font-size: 14px; font-weight: 800; color: #edf1f8; }
+  .from-line { font-size: 11.5px; color: #909cb0; margin-top: 2px; }
+  .mail-date { margin-left: auto; font-size: 11px; color: #8591a6; }
+  .mail-body { padding: 20px 30px 18px; font-size: 13.5px; line-height: 1.62; color: #cdd5e2; overflow: hidden; }
+  .mail-body p { margin-bottom: 12px; max-width: 1040px; }
+  .mail-body .hi { color: #eef2f8; font-weight: 700; }
+  .card {
+    margin-top: 16px; padding: 16px 20px; border-radius: 12px; max-width: 980px;
+    background: #151b26; border: 1px solid #273142;
+  }
+  .card h4 { font-size: 14px; color: #8fdcff; margin-bottom: 7px; }
+  .card p { margin: 0; color: #9ba7bb; font-size: 12.5px; }
+  .note { margin-top: 16px; color: #8f9bb0; font-size: 12px; }
+
+  /* footer legend */
+  .footer {
+    height: 60px; background: #141821; border-top: 1px solid #262c39;
+    display: flex; align-items: center; padding: 0 22px; gap: 18px;
+  }
+  .legend-item { display: flex; align-items: center; gap: 9px; flex: 1; min-width: 0; }
+  .legend-item .callout { width: 22px; height: 22px; box-shadow: 0 0 0 2px rgba(255,159,67,.16); }
+  .legend-text { font-size: 11.5px; color: #b3bdcd; line-height: 1.25; }
+  .legend-text b { color: #edf1f8; font-weight: 700; }
+</style>
+</head>
+<body>
+  <div class="titlebar">
+    <div class="traffic"><span></span><span></span><span></span></div>
+    <div class="title">Bya Mail — Proposta: contas na lateral, lista de mensagens em cima e mensagem embaixo</div>
+  </div>
+
+  <div class="main">
+    <div class="rail">
+      <div class="logo">B</div>
+      <div class="rail-item active">
+        <span class="rail-badge">3</span>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 7l9 6 9-6"/></svg>
+        Mail
+      </div>
+      <div class="rail-item">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M8 3v4M16 3v4M3 10h18"/></svg>
+        Calendar
+      </div>
+      <div class="rail-item">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="8" r="4"/><path d="M4 21c1.5-4 5-6 8-6s6.5 2 8 6"/></svg>
+        Contacts
+      </div>
+      <div class="rail-spacer"></div>
+      <div class="rail-item">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.2a1.7 1.7 0 0 0-1-1.5 1.7 1.7 0 0 0-1.9.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.9 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.2a1.7 1.7 0 0 0 1.5-1 1.7 1.7 0 0 0-.3-1.9l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.9.3h.1a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.2a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.9-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.9v.1a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.2a1.7 1.7 0 0 0-1.5 1z"/></svg>
+        Settings
+      </div>
+    </div>
+
+    <div class="sidebar">
+      <div class="sidebar-top">
+        <div class="new-msg">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M12 5v14M5 12h14"/></svg>
+          New message
+        </div>
+      </div>
+      <div class="section-label">
+        <span>ACCOUNTS</span>
+        <span class="callout" style="width:19px; height:19px; font-size:10.5px; box-shadow:none;">1</span>
+      </div>
+
+      <div class="accounts-scroll">
+        <div class="account active">
+          <div class="account-header">
+            <span class="chev"><svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2"><path d="M2.5 4.5L6 8l3.5-3.5"/></svg></span>
+            <span class="acct-avatar" style="background:#2563eb;">S</span>
+            <div style="flex:1;min-width:0;">
+              <div class="acct-name">SAC@ForeignMaster</div>
+              <div class="account-sub">IMAP · conta ativa</div>
+            </div>
+          </div>
+          <div class="folder selected">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 6h7l2 2h9v11H3z"/></svg>
+            <span class="label">Inbox</span><span class="count">38</span>
+          </div>
+          <div class="folder">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 4h13l3 3v13H4z"/><path d="M8 11h8M8 15h6"/></svg>
+            <span class="label">Drafts</span>
+          </div>
+          <div class="folder">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 3L3 10l7 3 3 7z"/></svg>
+            <span class="label">Sent</span>
+          </div>
+          <div class="folder">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3l9 17H3z"/><path d="M12 9v5M12 17h.01"/></svg>
+            <span class="label">Junk</span>
+          </div>
+          <div class="folder">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/></svg>
+            <span class="label">Trash</span><span class="count">1</span>
+          </div>
+          <div class="folder">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 8l9 6 9-6"/></svg>
+            <span class="label">Archive</span>
+          </div>
+          <div class="folder">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 6h7l2 2h9v11H3z"/></svg>
+            <span class="label">Proposals</span><span class="count">12</span>
+            <span class="callout" style="width:18px; height:18px; font-size:10px; box-shadow:none; margin-left:1px;">2</span>
+          </div>
+        </div>
+
+        <div class="acct-divider"></div>
+
+        <div class="account">
+          <div class="account-header">
+            <span class="chev"><svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2"><path d="M2.5 4.5L6 8l3.5-3.5"/></svg></span>
+            <span class="acct-avatar" style="background:#0d9488;">F</span>
+            <div style="flex:1;min-width:0;">
+              <div class="acct-name">Financeiro</div>
+              <div class="account-sub">financeiro@empresa.com.br</div>
+            </div>
+          </div>
+          <div class="folder">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 6h7l2 2h9v11H3z"/></svg>
+            <span class="label">Inbox</span><span class="count">122</span>
+          </div>
+          <div class="folder">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 4h13l3 3v13H4z"/><path d="M8 11h8M8 15h6"/></svg>
+            <span class="label">Drafts</span><span class="count">2</span>
+          </div>
+          <div class="folder">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 3L3 10l7 3 3 7z"/></svg>
+            <span class="label">Sent</span>
+          </div>
+          <div class="folder">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3l9 17H3z"/><path d="M12 9v5M12 17h.01"/></svg>
+            <span class="label">Junk</span>
+          </div>
+          <div class="folder">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/></svg>
+            <span class="label">Trash</span>
+          </div>
+        </div>
+
+        <div class="acct-divider"></div>
+
+        <div class="account">
+          <div class="account-header">
+            <span class="chev"><svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2"><path d="M2.5 4.5L6 8l3.5-3.5"/></svg></span>
+            <span class="acct-avatar" style="background:#7c3aed;">P</span>
+            <div style="flex:1;min-width:0;">
+              <div class="acct-name">Pessoal</div>
+              <div class="account-sub">pessoal@exemplo.com</div>
+            </div>
+          </div>
+          <div class="folder">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 6h7l2 2h9v11H3z"/></svg>
+            <span class="label">Inbox</span><span class="count unread">748</span>
+          </div>
+          <div class="folder">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 4h13l3 3v13H4z"/><path d="M8 11h8M8 15h6"/></svg>
+            <span class="label">Drafts</span>
+          </div>
+          <div class="folder">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 3L3 10l7 3 3 7z"/></svg>
+            <span class="label">Sent</span>
+          </div>
+          <div class="folder">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3l9 17H3z"/><path d="M12 9v5M12 17h.01"/></svg>
+            <span class="label">Junk</span>
+          </div>
+          <div class="folder">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/></svg>
+            <span class="label">Trash</span>
+          </div>
+        </div>
+
+        <div class="acct-divider"></div>
+
+        <div class="account">
+          <div class="account-header">
+            <span class="chev"><svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2"><path d="M4.5 2.5L8 6 4.5 9.5"/></svg></span>
+            <span class="acct-avatar" style="background:#b45309;">S</span>
+            <div style="flex:1;min-width:0;">
+              <div class="acct-name">Suporte</div>
+              <div class="account-sub">suporte@empresa.com.br</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="content">
+      <!-- message list on top -->
+      <div class="list-pane">
+        <div class="list-head">
+          <div class="list-head-left">
+            <div class="breadcrumb">
+              <span class="proj">SAC@ForeignMaster</span>
+              <svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 2.5L7.5 6 4 9.5"/></svg>
+              <span>Inbox</span>
+            </div>
+            <div class="list-title-row">
+              <div class="list-title">Inbox</div>
+              <div class="list-count">38 messages · 6 unread</div>
+            </div>
+          </div>
+          <div class="only-this">● Only this account’s mail <span class="callout">3</span></div>
+          <div class="search-box">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></svg>
+            Search this folder
+          </div>
+          <div class="chip">Unread</div>
+          <div class="chip">Starred</div>
+        </div>
+        <div class="table-head">
+          <div class="col-star">★</div>
+          <div class="col-subject">Subject</div>
+          <div class="col-from">From</div>
+          <div class="col-date">Date</div>
+        </div>
+        <div class="rows">
+          <div class="row unread">
+            <div class="star"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3l2.8 5.7 6.2.9-4.5 4.4 1.1 6.2L12 17.3 6.4 20.2 7.5 14 3 9.6l6.2-.9z"/></svg></div>
+            <div class="row-subject"><span class="unread-dot"></span><span class="subj-text">Proposta comercial — atualização do projeto</span></div>
+            <div class="row-from">Olá &lt;contato@exemplo.com&gt;</div>
+            <div class="row-date">00:16</div>
+          </div>
+          <div class="row selected">
+            <div class="star"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 3l2.8 5.7 6.2.9-4.5 4.4 1.1 6.2L12 17.3 6.4 20.2 7.5 14 3 9.6l6.2-.9z"/></svg></div>
+            <div class="row-subject"><span class="subj-text">[Job - 32974] Senior Consultant — Estratégia &amp; Dados</span></div>
+            <div class="row-from">Indeed &lt;donotreply@indeed.com&gt;</div>
+            <div class="row-date">19/12/2026, 16:29</div>
+          </div>
+          <div class="row unread">
+            <div class="star"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3l2.8 5.7 6.2.9-4.5 4.4 1.1 6.2L12 17.3 6.4 20.2 7.5 14 3 9.6l6.2-.9z"/></svg></div>
+            <div class="row-subject"><span class="unread-dot"></span><span class="subj-text">Anotações: "Reunião de planejamento" em 19 de dez.</span></div>
+            <div class="row-from">Gemini &lt;gemini-notes@google.com&gt;</div>
+            <div class="row-date">19/12/2026, 17:42</div>
+          </div>
+          <div class="row">
+            <div class="star"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3l2.8 5.7 6.2.9-4.5 4.4 1.1 6.2L12 17.3 6.4 20.2 7.5 14 3 9.6l6.2-.9z"/></svg></div>
+            <div class="row-subject"><span class="subj-text">Reserva agendada — confirmação</span></div>
+            <div class="row-from">Equipe &lt;contato@empresa.com.br&gt;</div>
+            <div class="row-date">19/12/2026, 15:07</div>
+          </div>
+          <div class="row">
+            <div class="star"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3l2.8 5.7 6.2.9-4.5 4.4 1.1 6.2L12 17.3 6.4 20.2 7.5 14 3 9.6l6.2-.9z"/></svg></div>
+            <div class="row-subject"><span class="subj-text">Re: contrato e documentação</span></div>
+            <div class="row-from">Renato &lt;renato@exemplo.com&gt;</div>
+            <div class="row-date">18/12/2026, 11:20</div>
+          </div>
+          <div class="row">
+            <div class="star"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3l2.8 5.7 6.2.9-4.5 4.4 1.1 6.2L12 17.3 6.4 20.2 7.5 14 3 9.6l6.2-.9z"/></svg></div>
+            <div class="row-subject"><span class="subj-text">Relatório semanal disponível</span></div>
+            <div class="row-from">Alerta &lt;alertas@servico.com&gt;</div>
+            <div class="row-date">17/12/2026, 09:45</div>
+          </div>
+          <div class="row">
+            <div class="star"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3l2.8 5.7 6.2.9-4.5 4.4 1.1 6.2L12 17.3 6.4 20.2 7.5 14 3 9.6l6.2-.9z"/></svg></div>
+            <div class="row-subject"><span class="subj-text">Confirmação de recebimento</span></div>
+            <div class="row-from">Sistema &lt;no-reply@exemplo.com&gt;</div>
+            <div class="row-date">16/12/2026, 18:04</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- reading pane below, full width -->
+      <div class="reader">
+        <div class="reader-top">
+          <div class="reader-subject-wrap">
+            <div class="subject-main">[Job - 32974] Senior Consultant — Estratégia &amp; Dados</div>
+            <div class="acct-pill"><span class="dot"></span> SAC@ForeignMaster</div>
+            <span class="callout">4</span>
+          </div>
+          <div class="reader-actions">
+            <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M9 14L4 9l5-5"/><path d="M4 9h11a5 5 0 0 1 0 10h-2"/></svg></div>
+            <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M15 14l5-5-5-5"/><path d="M20 9H9a5 5 0 0 0 0 10h2"/></svg></div>
+            <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M12 3l2.8 5.7 6.2.9-4.5 4.4 1.1 6.2L12 17.3 6.4 20.2 7.5 14 3 9.6l6.2-.9z"/></svg></div>
+            <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/></svg></div>
+          </div>
+        </div>
+        <div class="mail-header">
+          <div class="mail-from">
+            <div class="mail-avatar">IN</div>
+            <div>
+              <div class="from-name">Indeed &lt;donotreply@indeed.com&gt;</div>
+              <div class="from-line">para SAC@ForeignMaster · 19/12/2026, 16:29</div>
+            </div>
+            <div class="mail-date">[Job - 32974]</div>
+          </div>
+        </div>
+        <div class="mail-body">
+          <p>Olá, <span class="hi">SAC@ForeignMaster</span>!</p>
+          <p>Estas vagas correspondem ao alerta de vagas salvo. Veja abaixo as oportunidades que combinam com o seu perfil.</p>
+          <div class="card">
+            <h4>7 vagas abertas de arquiteto de IA — Estado de São Paulo</h4>
+            <p>Senior Consultant · Estratégia &amp; Soluções em Dados e IA · Brasil<br>Clique para ver os detalhes da vaga e se candidatar.</p>
+          </div>
+          <p class="note">Mensagem de exemplo para visualizar o layout proposto. A área de leitura ocupa toda a largura abaixo da lista, deixando o texto confortável de ler.</p>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="footer">
+    <div class="legend-item">
+      <span class="callout">1</span>
+      <div class="legend-text"><b>Contas agrupadas</b><br>cada conta pode ser expandida ou recolhida</div>
+    </div>
+    <div class="legend-item">
+      <span class="callout">2</span>
+      <div class="legend-text"><b>Pastas próprias por conta</b><br>Inbox, Sent, Junk e pastas personalizadas sem misturar</div>
+    </div>
+    <div class="legend-item">
+      <span class="callout">3</span>
+      <div class="legend-text"><b>Lista em cima</b><br>mostra somente os e-mails da conta e pasta selecionadas</div>
+    </div>
+    <div class="legend-item">
+      <span class="callout">4</span>
+      <div class="legend-text"><b>Mensagem embaixo</b><br>ocupa toda a largura, com a conta dona visível no cabeçalho</div>
+    </div>
+  </div>
+</body>
+</html>

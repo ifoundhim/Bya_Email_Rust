@@ -1,0 +1,33 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/bya-core",
+    "crates/bya-mime",
+    "crates/bya-store",
+    "crates/bya-proto",
+    "crates/bya-cli",
+    "crates/bya-calendar",
+    "crates/bya-gui",
+    "crates/bya-app",
+]
+
+[workspace.package]
+edition = "2021"
+version = "0.1.0"
+license = "MPL-2.0"
+description = "Bya Mail: an independent Rust mail client (mail engine core)"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive", "alloc", "rc"] }
+serde_json = "1"
+native-tls = "0.2"
+crossterm = "0.28"
+
+[profile.release]
+# "s" over 3: --22% bya-gui, --35% bya (measured vs 3, same
+# source); unwind and aws-lc-rs PQ key exchange kept — panic="abort"
+# was rejected because gpui-base catch_unwinds untrusted markdown.
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+strip = true

@@ -1,0 +1,20 @@
+[package]
+name = "bya-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description.workspace = true
+
+[[bin]]
+name = "bya"
+path = "src/main.rs"
+
+[dependencies]
+bya-core = { path = "../bya-core" }
+bya-mime = { path = "../bya-mime" }
+bya-store = { path = "../bya-store" }
+bya-proto = { path = "../bya-proto" }
+bya-calendar = { path = "../bya-calendar" }
+bya-app = { path = "../bya-app" }
+crossterm.workspace = true
+serde_json.workspace = true

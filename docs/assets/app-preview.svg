@@ -1,0 +1,277 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1320 880" role="img" aria-labelledby="title desc">
+  <title id="title">Bya Mail desktop window</title>
+  <desc id="desc">Three-pane mail window in soft daylight theme: accounts and folders on the left, a compact message list with sender, subject and date columns, and a compact reading pane below with quick action buttons.</desc>
+  <defs>
+    <style>
+      .ui { font-family: -apple-system, BlinkMacSystemFont, "Avenir Next", "Segoe UI", sans-serif; }
+      .serif { font-family: "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif; }
+      .mono { font-family: "SF Mono", ui-monospace, Menlo, monospace; }
+      .ink { fill: #33302b; }
+      .muted { fill: #7b7468; }
+      .accent { fill: #4f7ea8; }
+      .paper { fill: #f5f2ec; }
+      .surface { fill: #fbf9f4; }
+      .sidebar { fill: #eae6de; }
+      .line { stroke: #d8d2c6; stroke-width: 1; }
+      .soft { fill: #efeae0; }
+      .select { fill: #4f7ea8; fill-opacity: .12; }
+      .btn { fill: #fbf9f4; stroke: #d8d2c6; stroke-width: 1; }
+      .btn-strong { fill: #4f7ea8; }
+      .white { fill: #ffffff; }
+      .dot { fill: #4f7ea8; }
+      .star { fill: #c18a2e; }
+      .chip { fill: #4f7ea8; fill-opacity: .11; }
+      .tag { fill: #efeae0; }
+    </style>
+    <filter id="shadow" x="-10%" y="-10%" width="120%" height="125%">
+      <feDropShadow dx="0" dy="18" stdDeviation="24" flood-color="#4c4034" flood-opacity="0.16"/>
+    </filter>
+    <clipPath id="windowClip"><rect x="1" y="1" width="1318" height="878" rx="18"/></clipPath>
+  </defs>
+
+  <g filter="url(#shadow)">
+    <rect x="0" y="0" width="1320" height="880" rx="18" fill="#fbf9f4"/>
+  </g>
+  <g clip-path="url(#windowClip)">
+    <!-- title bar -->
+    <rect x="0" y="0" width="1320" height="38" fill="#f0ece4"/>
+    <circle cx="22" cy="19" r="6" fill="#e6857c"/>
+    <circle cx="42" cy="19" r="6" fill="#e7bd6b"/>
+    <circle cx="62" cy="19" r="6" fill="#88bf87"/>
+    <text x="660" y="24" text-anchor="middle" class="ui ink" font-size="12" font-weight="600">Bya Mail — Inbox</text>
+    <line x1="0" y1="38" x2="1320" y2="38" class="line"/>
+
+    <!-- rail -->
+    <rect x="0" y="38" width="58" height="842" class="sidebar"/>
+    <line x1="58" y1="38" x2="58" y2="880" class="line"/>
+    <rect x="11" y="53" width="36" height="36" rx="10" class="btn-strong"/>
+    <text x="29" y="76" text-anchor="middle" class="serif white" font-size="19" font-weight="700">B</text>
+    <g transform="translate(13 112)">
+      <rect width="32" height="32" rx="9" class="select"/>
+      <rect x="8" y="10" width="16" height="12" rx="2" fill="none" stroke="#4f7ea8" stroke-width="1.7"/>
+      <path d="M8 11l8 6 8-6" fill="none" stroke="#4f7ea8" stroke-width="1.7" stroke-linejoin="round"/>
+    </g>
+    <g transform="translate(13 162)" class="muted">
+      <rect x="7" y="9" width="18" height="16" rx="3" fill="none" stroke="#7b7468" stroke-width="1.6"/>
+      <line x1="7" y1="15" x2="25" y2="15" stroke="#7b7468" stroke-width="1.6"/>
+      <line x1="13" y1="7" x2="13" y2="11" stroke="#7b7468" stroke-width="1.6"/>
+      <line x1="19" y1="7" x2="19" y2="11" stroke="#7b7468" stroke-width="1.6"/>
+    </g>
+    <g transform="translate(13 210)" fill="none" stroke="#7b7468" stroke-width="1.6">
+      <circle cx="16" cy="12" r="4"/>
+      <path d="M8 26c1-5 4-7 8-7s7 2 8 7" stroke-linecap="round"/>
+    </g>
+    <g transform="translate(13 790)" fill="none" stroke="#7b7468" stroke-width="1.6">
+      <circle cx="16" cy="16" r="3"/>
+      <path d="M16 6v4M16 22v4M6 16h4M22 16h4M9 9l3 3M20 20l3 3M23 9l-3 3M12 20l-3 3" stroke-linecap="round"/>
+    </g>
+
+    <!-- sidebar -->
+    <rect x="58" y="38" width="274" height="842" class="sidebar"/>
+    <line x1="332" y1="38" x2="332" y2="880" class="line"/>
+
+    <rect x="74" y="54" width="242" height="34" rx="17" class="btn-strong"/>
+    <text x="195" y="76" text-anchor="middle" class="ui white" font-size="12.5" font-weight="600">+  New message</text>
+
+    <text x="78" y="124" class="ui muted" font-size="10.5" font-weight="700" letter-spacing="1.1">ACCOUNTS</text>
+
+    <!-- account 1 -->
+    <g transform="translate(78 140)">
+      <rect x="0" y="0" width="238" height="46" rx="10" class="soft"/>
+      <rect x="10" y="9" width="28" height="28" rx="8" class="btn-strong"/>
+      <text x="24" y="28" text-anchor="middle" class="ui white" font-size="11" font-weight="700">P</text>
+      <text x="48" y="20" class="ui ink" font-size="12.5" font-weight="600">Pessoal</text>
+      <text x="48" y="35" class="ui muted" font-size="10.5">IMAP · synced</text>
+      <text x="222" y="27" text-anchor="middle" class="ui mono accent" font-size="10">▾</text>
+    </g>
+    <!-- folders account 1 -->
+    <g transform="translate(96 196)" class="ui">
+      <rect x="0" y="0" width="220" height="30" rx="8" class="select"/>
+      <path d="M4 9h16v13H4z" fill="none" stroke="#4f7ea8" stroke-width="1.6"/>
+      <path d="M4 12h16" stroke="#4f7ea8" stroke-width="1.6"/>
+      <text x="30" y="20" class="ink" font-size="12" font-weight="600">Inbox</text>
+      <rect x="180" y="5" width="32" height="20" rx="10" class="chip"/>
+      <text x="196" y="19" text-anchor="middle" class="accent" font-size="10.5" font-weight="700">38</text>
+
+      <g transform="translate(0 36)">
+        <path d="M4 8l8 7 8-7M5 9h14v12H5z" fill="none" stroke="#7b7468" stroke-width="1.5"/>
+        <text x="30" y="20" class="ink" font-size="12">Sent</text>
+      </g>
+      <g transform="translate(0 72)">
+        <path d="M5 9h14v12H5zM8 9l2-3h8l2 3" fill="none" stroke="#7b7468" stroke-width="1.5"/>
+        <text x="30" y="20" class="ink" font-size="12">Drafts</text>
+        <text x="200" y="20" class="muted" font-size="10.5">2</text>
+      </g>
+      <g transform="translate(0 108)">
+        <path d="M6 9h12l2 7v5H4v-5zM8 17h8" fill="none" stroke="#7b7468" stroke-width="1.5"/>
+        <text x="30" y="20" class="ink" font-size="12">Trash</text>
+      </g>
+      <g transform="translate(0 144)">
+        <path d="M5 9h14v12H5zM5 13l4-4 3 3 2-2 5 3" fill="none" stroke="#7b7468" stroke-width="1.5"/>
+        <text x="30" y="20" class="ink" font-size="12">Archive</text>
+      </g>
+    </g>
+
+    <!-- account 2 -->
+    <g transform="translate(78 366)">
+      <rect x="0" y="0" width="238" height="46" rx="10"/>
+      <rect x="10" y="9" width="28" height="28" rx="8" fill="#5e8f73"/>
+      <text x="24" y="28" text-anchor="middle" class="ui white" font-size="11" font-weight="700">W</text>
+      <text x="48" y="20" class="ui ink" font-size="12.5" font-weight="600">Work</text>
+      <text x="48" y="35" class="ui muted" font-size="10.5">IMAP · synced</text>
+      <text x="222" y="27" text-anchor="middle" class="ui mono muted" font-size="10">▸</text>
+    </g>
+    <!-- account 3 -->
+    <g transform="translate(78 418)">
+      <rect x="0" y="0" width="238" height="46" rx="10"/>
+      <rect x="10" y="9" width="28" height="28" rx="8" fill="#8d7aa8"/>
+      <text x="24" y="28" text-anchor="middle" class="ui white" font-size="11" font-weight="700">S</text>
+      <text x="48" y="20" class="ui ink" font-size="12.5" font-weight="600">Support</text>
+      <text x="48" y="35" class="ui muted" font-size="10.5">IMAP · synced</text>
+      <text x="222" y="27" text-anchor="middle" class="ui mono muted" font-size="10">▸</text>
+    </g>
+
+    <!-- sidebar footer status -->
+    <line x1="78" y1="824" x2="312" y2="824" class="line"/>
+    <circle cx="84" cy="846" r="3" class="dot"/>
+    <text x="95" y="850" class="ui muted" font-size="11">Ready · all accounts up to date</text>
+    <text x="78" y="862" class="ui muted" font-size="10">A native Rust mail client</text>
+
+    <!-- main area -->
+    <rect x="332" y="38" width="988" height="842" class="surface"/>
+
+    <!-- folder header -->
+    <rect x="332" y="38" width="988" height="52" fill="#fbf9f4"/>
+    <text x="352" y="61" class="ui ink" font-size="15" font-weight="700">Inbox</text>
+    <text x="352" y="78" class="ui muted" font-size="10.5">6 messages · 2 unread · Pessoal</text>
+    <rect x="1030" y="48" width="196" height="30" rx="8" class="btn"/>
+    <circle cx="1050" cy="63" r="5" fill="none" stroke="#7b7468" stroke-width="1.5"/>
+    <line x1="1054" y1="67" x2="1058" y2="71" stroke="#7b7468" stroke-width="1.5"/>
+    <text x="1068" y="67" class="ui muted" font-size="11">Search this folder</text>
+    <rect x="1236" y="48" width="66" height="30" rx="8" class="btn"/>
+    <text x="1269" y="67" text-anchor="middle" class="ui ink" font-size="11">Sync</text>
+    <line x1="332" y1="90" x2="1320" y2="90" class="line"/>
+
+    <!-- list column header -->
+    <rect x="332" y="90" width="988" height="28" fill="#f0ece4"/>
+    <text x="350" y="108" class="ui muted" font-size="10" font-weight="600">●</text>
+    <text x="416" y="108" class="ui ink" font-size="10.5" font-weight="700">Correspondente</text>
+    <text x="728" y="108" class="ui muted" font-size="10.5" font-weight="600">Assunto</text>
+    <text x="1178" y="108" class="ui muted" font-size="10.5" font-weight="600">Data</text>
+    <path d="M1190 102l5 4-5 4" fill="none" stroke="#4f7ea8" stroke-width="1.5"/>
+    <line x1="332" y1="118" x2="1320" y2="118" class="line"/>
+
+    <!-- rows (list height ~300) -->
+    <g class="ui">
+      <!-- selected row -->
+      <rect x="340" y="122" width="972" height="32" rx="6" class="select"/>
+      <circle cx="352" cy="138" r="3" class="dot"/>
+      <circle cx="374" cy="138" r="11" fill="#e6d5e8"/>
+      <text x="374" y="142" text-anchor="middle" class="serif ink" font-size="9" font-weight="700">AL</text>
+      <text x="394" y="142" class="ink" font-size="12" font-weight="700">Ada Lovelace</text>
+      <text x="728" y="142" class="ink" font-size="12">Re: release notes for Bya Mail</text>
+      <text x="1178" y="142" class="accent mono" font-size="10">12:42</text>
+
+      <circle cx="374" cy="170" r="11" fill="#e8dcc2"/>
+      <text x="374" y="174" text-anchor="middle" class="serif ink" font-size="9" font-weight="700">TT</text>
+      <text x="394" y="174" class="ink" font-size="12" font-weight="700">Thunderbird Tour</text>
+      <text x="728" y="174" class="ink" font-size="12">Welcome aboard: three panes, zero webviews</text>
+      <circle cx="1192" cy="170" r="3" class="dot"/>
+      <text x="1202" y="174" class="accent mono" font-size="10">10:15</text>
+
+      <circle cx="374" cy="198" r="11" fill="#e3dfd5"/>
+      <text x="374" y="202" text-anchor="middle" class="serif ink" font-size="9" font-weight="700">RW</text>
+      <text x="394" y="202" class="muted" font-size="12" font-weight="600">Rust Weekly</text>
+      <text x="728" y="202" class="muted" font-size="12">Issue 41: small binaries, fast engines</text>
+      <text x="1178" y="202" class="muted mono" font-size="10">09:02</text>
+
+      <circle cx="374" cy="226" r="11" fill="#dbe8e1"/>
+      <text x="374" y="230" text-anchor="middle" class="serif ink" font-size="9" font-weight="700">ML</text>
+      <text x="394" y="230" class="ink" font-size="12" font-weight="600">Mutt Club</text>
+      <text x="728" y="230" class="muted" font-size="12">Saw the switch. We’re proud of you.</text>
+      <text x="1178" y="230" class="muted mono" font-size="10">Yesterday</text>
+
+      <circle cx="374" cy="254" r="11" fill="#e8dcc2"/>
+      <text x="374" y="258" text-anchor="middle" class="serif ink" font-size="9" font-weight="700">PM</text>
+      <text x="394" y="258" class="ink" font-size="12" font-weight="600">Postmaster</text>
+      <text x="728" y="258" class="muted" font-size="12">Delivery status notification</text>
+      <path d="M1100 253l4 3 4-3" fill="none" stroke="#7b7468" stroke-width="1.4"/>
+      <text x="1178" y="258" class="muted mono" font-size="10">Mon</text>
+
+      <circle cx="374" cy="282" r="11" fill="#e3dfd5"/>
+      <text x="374" y="286" text-anchor="middle" class="serif ink" font-size="9" font-weight="700">CB</text>
+      <text x="394" y="286" class="ink" font-size="12" font-weight="600">Charles Babbage</text>
+      <text x="728" y="286" class="muted" font-size="12">Re: Difference Engine invoice #1843</text>
+      <text x="1178" y="286" class="muted mono" font-size="10">Dec 16</text>
+    </g>
+
+    <!-- divider -->
+    <rect x="332" y="330" width="988" height="5" fill="#e7e1d7"/>
+    <rect x="800" y="331" width="52" height="3" rx="1.5" fill="#c8c0b3"/>
+
+    <!-- reading pane header -->
+    <rect x="332" y="335" width="988" height="206" fill="#fbf9f4"/>
+    <line x1="332" y1="541" x2="1320" y2="541" class="line"/>
+
+    <!-- quick actions top right -->
+    <g class="ui" font-size="10.5">
+      <rect x="930" y="348" width="76" height="25" rx="6" class="btn"/>
+      <text x="968" y="364" text-anchor="middle" class="ink" font-weight="600">Reply</text>
+      <rect x="1012" y="348" width="86" height="25" rx="6" class="btn"/>
+      <text x="1055" y="364" text-anchor="middle" class="ink" font-weight="600">Forward</text>
+      <rect x="1104" y="348" width="76" height="25" rx="6" class="btn"/>
+      <text x="1142" y="364" text-anchor="middle" class="ink" font-weight="600">Archive</text>
+      <rect x="1186" y="348" width="52" height="25" rx="6" class="btn"/>
+      <text x="1212" y="364" text-anchor="middle" class="ink" font-weight="600">Spam</text>
+      <rect x="1244" y="348" width="54" height="25" rx="6" class="btn"/>
+      <text x="1271" y="364" text-anchor="middle" class="ink" font-weight="600">Delete</text>
+      <rect x="930" y="381" width="368" height="1" fill="none"/>
+    </g>
+
+    <text x="352" y="369" class="ui muted" font-size="10.5">De</text>
+    <text x="414" y="369" class="ui ink" font-size="12.5" font-weight="700">Ada Lovelace</text>
+    <text x="532" y="369" class="ui muted" font-size="10.5">ada@analytical.example</text>
+
+    <text x="352" y="396" class="ui muted" font-size="10.5">Para</text>
+    <text x="414" y="396" class="ui ink" font-size="11.5">You, Charles Babbage</text>
+    <rect x="1144" y="383" width="76" height="20" rx="8" class="chip"/>
+    <text x="1182" y="397" text-anchor="middle" class="accent" font-size="9.5" font-weight="700">Pessoal</text>
+    <text x="1276" y="397" text-anchor="end" class="ui muted mono" font-size="9.5">12:42</text>
+
+    <text x="352" y="423" class="ui muted" font-size="10.5">Assunto</text>
+    <text x="414" y="423" class="ui ink" font-size="13" font-weight="700">Re: release notes for Bya Mail</text>
+
+    <text x="352" y="450" class="ui muted" font-size="10.5">Etiquetas</text>
+    <rect x="414" y="438" width="60" height="18" rx="9" class="tag"/>
+    <circle cx="426" cy="447" r="3" class="dot"/>
+    <text x="434" y="451" class="ui ink" font-size="9.5">Work</text>
+    <rect x="480" y="438" width="64" height="18" rx="9" class="tag"/>
+    <circle cx="492" cy="447" r="3" class="star"/>
+    <text x="500" y="451" class="ui ink" font-size="9.5">Follow up</text>
+
+    <!-- body -->
+    <text x="352" y="510" class="ui ink" font-size="12.5">Dear You,</text>
+    <text x="352" y="536" class="ui ink" font-size="12.5">Welcome to Bya Mail — your mail, already sorted, before the kettle boils.</text>
+
+    <line x1="332" y1="541" x2="1320" y2="541" class="line"/>
+
+    <!-- body pane -->
+    <g class="ui">
+      <text x="352" y="576" class="ui ink" font-size="12.5">Bya Mail keeps every account in its own scope, so folders and counts never mix.</text>
+      <text x="352" y="600" class="ui muted" font-size="12">Local mail is stored as plain Maildir; passwords stay in the OS keychain.</text>
+      <rect x="352" y="628" width="440" height="66" rx="10" class="btn"/>
+      <rect x="368" y="644" width="34" height="34" rx="8" class="tag"/>
+      <path d="M380 655h10v12h-10zM383 655v-3h7l3 3" fill="none" stroke="#7b7468" stroke-width="1.4"/>
+      <text x="414" y="657" class="ui ink" font-size="11.5" font-weight="600">release-notes.md</text>
+      <text x="414" y="673" class="ui muted" font-size="10">text/markdown · 2 KB</text>
+      <text x="760" y="663" class="ui accent" font-size="10.5" font-weight="600">Save</text>
+    </g>
+
+    <text x="352" y="742" class="ui ink" font-size="12.5">Warmly,</text>
+    <text x="352" y="766" class="ui ink" font-size="12.5" font-weight="600">Ada</text>
+    <line x1="332" y1="848" x2="1320" y2="848" class="line"/>
+    <circle cx="352" cy="864" r="3" class="dot"/>
+    <text x="362" y="868" class="ui muted" font-size="10">Ready · 1 process · native GPUI · 0 webviews</text>
+    <text x="1304" y="868" text-anchor="end" class="ui muted mono" font-size="9.5">~/.bya</text>
+  </g>
+</svg>

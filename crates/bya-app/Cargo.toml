@@ -1,0 +1,14 @@
+[package]
+name = "bya-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Bya Mail use-case layer: sync, send and account provisioning shared by every frontend"
+
+[dependencies]
+bya-core = { path = "../bya-core" }
+bya-store = { path = "../bya-store" }
+bya-proto = { path = "../bya-proto" }
+bya-calendar = { path = "../bya-calendar" }
+serde.workspace = true
+serde_json.workspace = true

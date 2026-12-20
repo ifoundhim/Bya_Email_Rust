@@ -1,0 +1,33 @@
+[package]
+name = "bya-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description.workspace = true
+
+[[bin]]
+name = "bya-gui"
+path = "src/main.rs"
+
+[dependencies]
+bya-core = { path = "../bya-core" }
+bya-mime = { path = "../bya-mime" }
+bya-store = { path = "../bya-store" }
+bya-proto = { path = "../bya-proto" }
+bya-calendar = { path = "../bya-calendar" }
+bya-app = { path = "../bya-app" }
+gpui-kit = "1"
+gpui-base = "1.0.0"
+rfd = "0.15"
+serde_json.workspace = true
+serde.workspace = true
+# Remote images, fetched only when the user clicks "Load remote images".
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "native-tls", "gzip"] }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+[features]
+# In-process UI driver for screenshots/automation (debug builds only):
+# GPUI_KIT_DRIVER=stdin cargo run -p bya-gui --features driver
+driver = ["gpui-kit/driver"]

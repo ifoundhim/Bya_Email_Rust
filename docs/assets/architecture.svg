@@ -1,0 +1,93 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 620" role="img" aria-labelledby="title desc">
+  <title id="title">Bya Mail architecture</title>
+  <desc id="desc">Three front ends (desktop GUI in GPUI, terminal UI, CLI) share the bya-app service layer, which uses core, store, MIME, protocol and calendar crates; data lives in a Maildir profile and secrets stay in the OS keychain.</desc>
+  <defs>
+    <style>
+      .ui { font-family: -apple-system, BlinkMacSystemFont, "Avenir Next", "Segoe UI", sans-serif; }
+      .mono { font-family: "SF Mono", ui-monospace, Menlo, monospace; }
+      .ink { fill: #33302b; }
+      .muted { fill: #7b7468; }
+      .accent { fill: #4f7ea8; }
+      .box { fill: #fbf9f4; stroke: #d8d2c6; stroke-width: 1.4; }
+      .tint { fill: #eae6de; }
+      .line { stroke: #b9b1a3; stroke-width: 1.6; fill: none; }
+      .dash { stroke: #b9b1a3; stroke-width: 1.4; fill: none; stroke-dasharray: 5 6; }
+    </style>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0L10 5L0 10z" fill="#b9b1a3"/>
+    </marker>
+  </defs>
+  <rect width="1200" height="620" rx="18" fill="#f5f2ec"/>
+  <text x="48" y="58" class="ui ink" font-size="13" font-weight="700" letter-spacing="1.4">ARCHITECTURE</text>
+  <text x="48" y="92" class="ui ink" font-size="28" font-weight="700">One engine. Three front ends.</text>
+
+  <!-- front ends -->
+  <g>
+    <rect x="48" y="130" width="250" height="70" rx="12" class="box"/>
+    <text x="70" y="158" class="ui ink" font-size="15" font-weight="700">Desktop GUI</text>
+    <text x="70" y="180" class="ui muted" font-size="12">bya-gui · GPUI + gpui-kit</text>
+    <rect x="318" y="130" width="250" height="70" rx="12" class="box"/>
+    <text x="340" y="158" class="ui ink" font-size="15" font-weight="700">Terminal UI</text>
+    <text x="340" y="180" class="ui muted" font-size="12">bya-cli tui · crossterm</text>
+    <rect x="588" y="130" width="250" height="70" rx="12" class="box"/>
+    <text x="610" y="158" class="ui ink" font-size="15" font-weight="700">Command line</text>
+    <text x="610" y="180" class="ui muted" font-size="12">bya · scriptable, --json</text>
+  </g>
+  <path d="M173 200v50" class="line" marker-end="url(#arrow)"/>
+  <path d="M443 200v50" class="line" marker-end="url(#arrow)"/>
+  <path d="M713 200v50" class="line" marker-end="url(#arrow)"/>
+
+  <!-- service layer -->
+  <rect x="48" y="254" width="790" height="78" rx="12" class="tint"/>
+  <text x="70" y="284" class="ui ink" font-size="15" font-weight="700">bya-app</text>
+  <text x="70" y="306" class="ui muted" font-size="12">Accounts · sync · send · Thunderbird import · service layer</text>
+
+  <path d="M443 332v44" class="line" marker-end="url(#arrow)"/>
+
+  <!-- crates -->
+  <g>
+    <rect x="48" y="380" width="148" height="74" rx="12" class="box"/>
+    <text x="66" y="409" class="mono ink" font-size="12.5" font-weight="700">bya-core</text>
+    <text x="66" y="429" class="ui muted" font-size="10.5">accounts, tags, filters</text>
+    <text x="66" y="443" class="ui muted" font-size="10.5">threads, search syntax</text>
+
+    <rect x="210" y="380" width="148" height="74" rx="12" class="box"/>
+    <text x="228" y="409" class="mono ink" font-size="12.5" font-weight="700">bya-store</text>
+    <text x="228" y="429" class="ui muted" font-size="10.5">Maildir, tags, search</text>
+    <text x="228" y="443" class="ui muted" font-size="10.5">CONDSTORE, Gloda</text>
+
+    <rect x="372" y="380" width="148" height="74" rx="12" class="box"/>
+    <text x="390" y="409" class="mono ink" font-size="12.5" font-weight="700">bya-mime</text>
+    <text x="390" y="429" class="ui muted" font-size="10.5">MIME, RFC 2047</text>
+    <text x="390" y="443" class="ui muted" font-size="10.5">HTML to text/clean</text>
+
+    <rect x="534" y="380" width="148" height="74" rx="12" class="box"/>
+    <text x="552" y="409" class="mono ink" font-size="12.5" font-weight="700">bya-proto</text>
+    <text x="552" y="429" class="ui muted" font-size="10.5">IMAP, POP3, SMTP</text>
+    <text x="552" y="443" class="ui muted" font-size="10.5">OAuth2, CalDAV</text>
+
+    <rect x="696" y="380" width="148" height="74" rx="12" class="box"/>
+    <text x="714" y="409" class="mono ink" font-size="12.5" font-weight="700">bya-calendar</text>
+    <text x="714" y="429" class="ui muted" font-size="10.5">iTIP, recurrence</text>
+    <text x="714" y="443" class="ui muted" font-size="10.5">time zones, CalDAV</text>
+  </g>
+
+  <!-- data side -->
+  <path d="M850 292h74" class="line" marker-end="url(#arrow)"/>
+  <rect x="940" y="130" width="212" height="98" rx="12" class="box"/>
+  <text x="962" y="160" class="ui ink" font-size="14" font-weight="700">Maildir profile</text>
+  <text x="962" y="181" class="ui muted" font-size="11">One folder scope per account</text>
+  <text x="962" y="198" class="ui muted" font-size="11">~/.bya · plain files, no DB</text>
+  <text x="962" y="215" class="ui muted" font-size="11">sync state · tags · accounts</text>
+
+  <rect x="940" y="252" width="212" height="98" rx="12" class="box"/>
+  <text x="962" y="282" class="ui ink" font-size="14" font-weight="700">OS keychain</text>
+  <text x="962" y="303" class="ui muted" font-size="11">No passwords on disk</text>
+  <text x="962" y="320" class="ui muted" font-size="11">Service: bya</text>
+  <text x="962" y="337" class="ui muted" font-size="11">OAuth tokens (0600)</text>
+
+  <path d="M860 418h54v-56" class="dash" marker-end="url(#arrow)"/>
+
+  <text x="48" y="512" class="ui muted" font-size="11.5">One Rust workspace · zero webviews · threads for sync and send · GUI and CLI share the same profile</text>
+  <text x="48" y="578" class="mono muted" font-size="10.5">MPL-2.0 · builds on macOS, Linux and Windows</text>
+</svg>

@@ -1,0 +1,459 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bya Mail — a lightweight, fast email client in Rust</title>
+<meta name="description" content="Bya Mail is a native desktop email client written in Rust. It opens in 0.25 s, ships as a 20.8 MiB app, imports Thunderbird mail and keeps everything in plain Maildir.">
+<meta name="theme-color" content="#f5f2ec">
+<meta property="og:title" content="Bya Mail — email, without the weight">
+<meta property="og:description" content="A native, open-source email client in Rust: three-pane mail, Thunderbird import, plain Maildir, one process, no webviews.">
+<meta property="og:type" content="website">
+<meta property="og:image" content="assets/app-preview.svg">
+<link rel="icon" type="image/png" href="assets/favicon.png">
+<style>
+  :root {
+    --paper: #f5f2ec;
+    --surface: #fbf9f4;
+    --sidebar: #eae6de;
+    --ink: #33302b;
+    --muted: #746d61;
+    --line: #d8d2c6;
+    --line-strong: #b9b1a3;
+    --accent: #4f7ea8;
+    --accent-deep: #3c658a;
+    --warm: #c18a2e;
+    --night: #232a34;
+    --night-ink: #f3efe7;
+    --night-muted: #aeb5bf;
+    --display: "Iowan Old Style", "Palatino Linotype", Palatino, "Book Antiqua", Georgia, serif;
+    --body: "Avenir Next", "Segoe UI", system-ui, -apple-system, sans-serif;
+    --mono: "SF Mono", ui-monospace, Menlo, Consolas, monospace;
+    --wrap: 1160px;
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0;
+    background: var(--paper);
+    color: var(--ink);
+    font-family: var(--body);
+    font-size: 17px;
+    line-height: 1.6;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+  img { max-width: 100%; display: block; }
+  a { color: var(--accent-deep); text-decoration-thickness: 1px; text-underline-offset: 3px; }
+  a:hover { color: var(--ink); }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; border-radius: 3px; }
+  .wrap { width: min(var(--wrap), calc(100% - 48px)); margin: 0 auto; }
+  .hero .wrap > *, .split > *, .showcase .wrap > *, .arch-grid > *, .start-grid > * { min-width: 0; }
+  .terminal, .table-wrap, pre, .hero-art, .showcase img, .arch img { max-width: 100%; }
+  .skip { position: absolute; left: -999px; top: 8px; background: var(--surface); padding: 10px 14px; z-index: 100; }
+  .skip:focus { left: 12px; }
+
+  /* header */
+  .site-head {
+    position: sticky; top: 0; z-index: 50;
+    background: color-mix(in srgb, var(--paper) 92%, transparent);
+    backdrop-filter: blur(12px);
+    border-bottom: 1px solid var(--line);
+  }
+  .site-head .wrap { display: flex; align-items: center; justify-content: space-between; gap: 16px; height: 64px; }
+  .brand { display: flex; align-items: center; gap: 11px; color: var(--ink); text-decoration: none; font-weight: 700; letter-spacing: -0.01em; }
+  .brand img { width: 30px; height: 30px; border-radius: 8px; }
+  .brand span { font-family: var(--display); font-size: 21px; }
+  .nav { display: flex; align-items: center; gap: 22px; font-size: 14px; }
+  .nav a { color: var(--muted); text-decoration: none; }
+  .nav a:hover { color: var(--ink); }
+  .nav .gh { border: 1px solid var(--line-strong); border-radius: 999px; padding: 6px 14px; color: var(--ink); font-weight: 600; }
+  .nav .gh:hover { background: var(--surface); border-color: var(--ink); }
+
+  /* hero */
+  .hero { padding: 84px 0 62px; }
+  .hero .wrap { display: grid; grid-template-columns: minmax(0, 0.92fr) minmax(0, 1.18fr); gap: 56px; align-items: center; }
+  .kicker { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; color: var(--muted); margin-bottom: 20px; }
+  .kicker i { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); }
+  h1 {
+    font-family: var(--display);
+    font-weight: 600;
+    font-size: clamp(44px, 5.4vw, 72px);
+    line-height: 1.02;
+    letter-spacing: -0.035em;
+    margin: 0 0 24px;
+    max-width: 11ch;
+  }
+  .lead { font-size: 19px; line-height: 1.55; color: #554f45; margin: 0 0 30px; max-width: 46ch; }
+  .actions { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; }
+  .btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+    border: 1px solid var(--line-strong); border-radius: 10px;
+    padding: 12px 19px; font-size: 15px; font-weight: 600;
+    color: var(--ink); text-decoration: none; background: var(--surface);
+    transition: background .15s ease, border-color .15s ease, transform .15s ease;
+  }
+  .btn:hover { border-color: var(--ink); color: var(--ink); }
+  .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .btn.primary:hover { background: var(--accent-deep); border-color: var(--accent-deep); color: #fff; transform: translateY(-1px); }
+  .hero-note { margin-top: 22px; font-size: 13px; color: var(--muted); }
+  .hero-note code { font-family: var(--mono); font-size: 12px; background: var(--sidebar); padding: 2px 6px; border-radius: 5px; color: var(--ink); }
+  .hero-art {
+    position: relative;
+    padding: 14px;
+    background: linear-gradient(145deg, #efe9de, #e5dfd4);
+    border: 1px solid var(--line);
+    border-radius: 22px;
+    transform: rotate(0.5deg);
+  }
+  .hero-art::before {
+    content: "";
+    position: absolute; inset: 14px;
+    border-radius: 12px;
+    box-shadow: 0 28px 60px rgba(70, 58, 42, .18);
+    z-index: -1;
+  }
+  .hero-art img { border-radius: 12px; border: 1px solid rgba(90, 78, 62, .16); }
+
+  /* numbers */
+  .numbers { border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); }
+  .numbers .wrap { display: grid; grid-template-columns: repeat(4, 1fr); }
+  .num { padding: 26px 22px; border-left: 1px solid var(--line); }
+  .num:first-child { border-left: 0; padding-left: 0; }
+  .num strong { display: block; font-family: var(--display); font-weight: 600; font-size: 38px; line-height: 1; letter-spacing: -0.03em; margin-bottom: 8px; }
+  .num span { font-size: 13px; color: var(--muted); line-height: 1.4; display: block; }
+  .numbers-note { padding: 12px 0 0; font-size: 12px; color: var(--muted); }
+
+  section { padding: 92px 0; }
+  .split { display: grid; grid-template-columns: minmax(0, 0.78fr) minmax(0, 1.22fr); gap: 70px; align-items: start; }
+  h2 {
+    font-family: var(--display);
+    font-weight: 600;
+    font-size: clamp(32px, 3.6vw, 46px);
+    line-height: 1.08;
+    letter-spacing: -0.025em;
+    margin: 0 0 16px;
+  }
+  .section-head p { margin: 0; color: var(--muted); max-width: 38ch; font-size: 16px; }
+  .section-label { font-size: 13px; font-weight: 700; letter-spacing: .01em; color: var(--accent-deep); margin: 0 0 14px; }
+
+  /* feature rows */
+  .features { border-top: 1px solid var(--line); }
+  .feature { display: grid; grid-template-columns: 44px 1fr; gap: 18px; padding: 26px 0; border-bottom: 1px solid var(--line); }
+  .feature .ico { width: 38px; height: 38px; border-radius: 10px; background: var(--sidebar); display: grid; place-items: center; color: var(--accent-deep); }
+  .feature .ico svg { width: 19px; height: 19px; stroke: currentColor; fill: none; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+  .feature h3 { margin: 1px 0 6px; font-size: 17px; font-weight: 700; letter-spacing: -0.01em; }
+  .feature p { margin: 0; color: var(--muted); font-size: 15px; line-height: 1.58; max-width: 58ch; }
+  .feature code { font-family: var(--mono); font-size: 12.5px; background: var(--sidebar); padding: 1px 5px; border-radius: 4px; }
+
+  /* showcase */
+  .showcase { background: var(--surface); border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); }
+  .showcase .wrap { display: grid; grid-template-columns: minmax(0, 0.72fr) minmax(0, 1.28fr); gap: 60px; align-items: center; }
+  .showcase img { border-radius: 16px; border: 1px solid var(--line); box-shadow: 0 20px 50px rgba(70, 58, 42, .12); }
+  .caption { margin-top: 14px; font-size: 12.5px; color: var(--muted); }
+  .mini-list { list-style: none; margin: 24px 0 0; padding: 0; border-top: 1px solid var(--line); }
+  .mini-list li { display: flex; gap: 14px; padding: 13px 0; border-bottom: 1px solid var(--line); font-size: 14.5px; color: #4d473e; }
+  .mini-list b { color: var(--ink); font-weight: 600; }
+
+  /* benchmark */
+  .bench-head { display: flex; justify-content: space-between; align-items: end; gap: 24px; margin-bottom: 34px; }
+  .bench-head p { max-width: 42ch; color: var(--muted); margin: 0; font-size: 15px; }
+  .table-wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: 14px; background: var(--surface); }
+  table { width: 100%; border-collapse: collapse; font-size: 14.5px; min-width: 620px; }
+  th, td { text-align: left; padding: 13px 20px; border-bottom: 1px solid var(--line); }
+  tr:last-child td { border-bottom: 0; }
+  thead th { font-size: 12px; color: var(--muted); font-weight: 700; letter-spacing: .05em; background: var(--sidebar); }
+  th:not(:first-child), td:not(:first-child) { text-align: right; font-variant-numeric: tabular-nums; }
+  td:first-child { color: #4d473e; }
+  td.win { font-weight: 700; color: var(--ink); }
+  td.win::after { content: "  ●"; color: var(--accent); font-size: 9px; vertical-align: 1px; }
+  .bench-foot { display: flex; justify-content: space-between; gap: 20px; flex-wrap: wrap; margin-top: 14px; font-size: 12.5px; color: var(--muted); }
+
+  /* architecture */
+  .arch { background: var(--surface); border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); }
+  .arch-grid { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 0.75fr); gap: 48px; align-items: center; }
+  .arch img { border-radius: 16px; border: 1px solid var(--line); }
+  .crate-list { list-style: none; margin: 24px 0 0; padding: 0; }
+  .crate-list li { padding: 11px 0; border-top: 1px solid var(--line); font-size: 14px; color: var(--muted); display: grid; grid-template-columns: 112px 1fr; gap: 12px; }
+  .crate-list code { font-family: var(--mono); font-size: 12.5px; color: var(--ink); }
+
+  /* quick start */
+  .start { padding-bottom: 100px; }
+  .start-grid { display: grid; grid-template-columns: minmax(0, 0.82fr) minmax(0, 1.18fr); gap: 56px; align-items: center; }
+  .start ul { margin: 22px 0 0; padding: 0; list-style: none; font-size: 14.5px; color: var(--muted); }
+  .start li { padding: 7px 0; display: flex; gap: 10px; }
+  .start li::before { content: "→"; color: var(--accent); font-weight: 700; }
+  .terminal { background: var(--night); color: var(--night-ink); border-radius: 16px; border: 1px solid #343d4a; overflow: hidden; }
+  .term-bar { display: flex; align-items: center; justify-content: space-between; padding: 13px 18px; border-bottom: 1px solid #343d4a; font-size: 12px; color: var(--night-muted); }
+  .term-bar span { font-family: var(--mono); }
+  .copy {
+    background: transparent; border: 1px solid #4b5664; color: var(--night-muted);
+    font: 600 11.5px var(--body); padding: 5px 10px; border-radius: 7px; cursor: pointer;
+  }
+  .copy:hover { border-color: #93a0af; color: var(--night-ink); }
+  pre { margin: 0; padding: 22px 22px 24px; overflow-x: auto; font-family: var(--mono); font-size: 13px; line-height: 1.75; }
+  pre .c { color: #8e99a7; }
+  pre .cmd { color: #d7e6f4; }
+  pre .hl { color: #9cc3e8; }
+  .term-foot { border-top: 1px solid #343d4a; padding: 12px 18px; font-size: 12px; color: var(--night-muted); display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+  .term-foot a { color: #b9d5ef; }
+
+  /* footer */
+  footer { border-top: 1px solid var(--line); padding: 34px 0 46px; font-size: 13px; color: var(--muted); }
+  .foot-top { display: flex; justify-content: space-between; gap: 24px; flex-wrap: wrap; margin-bottom: 16px; }
+  .foot-links { display: flex; gap: 20px; flex-wrap: wrap; }
+  footer p { margin: 0; max-width: 82ch; line-height: 1.6; }
+
+  @media (max-width: 1000px) {
+    .hero .wrap, .split, .showcase .wrap, .arch-grid, .start-grid { grid-template-columns: 1fr; gap: 42px; }
+    .hero { padding-top: 54px; }
+    .hero-art { transform: none; }
+    .numbers .wrap { grid-template-columns: repeat(2, 1fr); }
+    .num { padding: 22px 0; border-left: 0; }
+    .num:nth-child(even) { padding-left: 26px; border-left: 1px solid var(--line); }
+    .num:nth-child(n+3) { border-top: 1px solid var(--line); }
+    .showcase .wrap { direction: rtl; }
+    .showcase .wrap > * { direction: ltr; }
+    .bench-head { flex-direction: column; align-items: start; }
+  }
+  @media (max-width: 600px) {
+    body { font-size: 16px; }
+    .wrap { width: min(var(--wrap), calc(100% - 32px)); }
+    .nav a:not(.gh) { display: none; }
+    section { padding: 64px 0; }
+    .feature { grid-template-columns: 1fr; gap: 12px; }
+    .crate-list li { grid-template-columns: 1fr; gap: 2px; }
+    .hero-art { padding: 8px; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    html { scroll-behavior: auto; }
+    .btn { transition: none; }
+  }
+</style>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+
+<header class="site-head">
+  <div class="wrap">
+    <a class="brand" href="#top" aria-label="Bya Mail home">
+      <img src="assets/icon-256.png" alt="">
+      <span>Bya Mail</span>
+    </a>
+    <nav class="nav" aria-label="Primary">
+      <a href="#features">Features</a>
+      <a href="#speed">Speed</a>
+      <a href="#architecture">Architecture</a>
+      <a href="#start">Build</a>
+      <a class="gh" href="https://github.com/ifoundhim/Bya_Email_Rust">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<main id="main">
+  <section class="hero" id="top">
+    <div class="wrap">
+      <div>
+        <div class="kicker"><i></i> Open source · Rust · GPUI · MPL-2.0</div>
+        <h1>Email, without the weight.</h1>
+        <p class="lead">Bya Mail is a native desktop email client written in Rust. It opens in a quarter of a second, stores your mail in plain Maildir, brings your Thunderbird accounts and local folders with it, and stays out of your way.</p>
+        <div class="actions">
+          <a class="btn primary" href="https://github.com/ifoundhim/Bya_Email_Rust#build--test">Build from source</a>
+          <a class="btn" href="https://github.com/ifoundhim/Bya_Email_Rust">View on GitHub</a>
+        </div>
+        <p class="hero-note">One native process. No webview. No telemetry. <code>~/.bya</code> is yours.</p>
+      </div>
+      <div class="hero-art">
+        <img src="assets/app-preview.svg" alt="Bya Mail window in soft daylight theme: accounts and folders in a left sidebar, a message list with sender, subject and date columns on top, and a compact reading pane below with quick action buttons.">
+      </div>
+    </div>
+  </section>
+
+  <div class="numbers" aria-label="Benchmark highlights">
+    <div class="wrap">
+      <div class="num"><strong>0.25 s</strong><span>to show the window with a full Inbox</span></div>
+      <div class="num"><strong>20.8 MiB</strong><span>app bundle on disk (Thunderbird: 554.8 MiB)</span></div>
+      <div class="num"><strong>72 MiB</strong><span>memory footprint at 90 s, all processes</span></div>
+      <div class="num"><strong>1</strong><span>process and 0.1% idle CPU</span></div>
+    </div>
+  </div>
+  <div class="wrap numbers-note">Measured against Thunderbird 162.0 on a 5,000-message Inbox, warm caches, median of 5 runs. <a href="#speed">See the full numbers</a>.</div>
+
+  <section id="features">
+    <div class="wrap split">
+      <div class="section-head">
+        <p class="section-label">Why Bya</p>
+        <h2>A mail client that feels like a tool.</h2>
+        <p>Three panes, compact rows, account-scoped folders and a reader that gets out of the way. Built for people with too much mail and no patience for bloated apps.</p>
+      </div>
+      <div class="features">
+        <article class="feature">
+          <div class="ico" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18M8 9v11"/></svg></div>
+          <div><h3>Native speed, not a browser in a trench coat</h3><p>The desktop app is built on GPUI, a native Rust UI toolkit. No Chromium, no XUL, no JavaScript runtime — just one process that starts fast and stays small.</p></div>
+        </article>
+        <article class="feature">
+          <div class="ico" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 3v12M7 10l5 5 5-5M4 19h16"/></svg></div>
+          <div><h3>Bring your Thunderbird mail with you</h3><p>Imports accounts, identities, SMTP/IMAP settings and every local mbox folder from a Thunderbird profile — resumable, streaming one message at a time. Passwords are never copied.</p></div>
+        </article>
+        <article class="feature">
+          <div class="ico" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M4 7l8-4 8 4v10l-8 4-8-4z"/><path d="M4 7l8 4 8-4M12 11v10"/></svg></div>
+          <div><h3>Your mail is yours</h3><p>Messages live as standard Maildir files (<code>:2,SF</code> flags and all), readable by any tool. Account storage is scoped, folders stay separate, and there is no proprietary database in the middle.</p></div>
+        </article>
+        <article class="feature">
+          <div class="ico" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M4 6h16v12H4z"/><path d="M4 7l8 6 8-6"/></svg></div>
+          <div><h3>A real mail engine underneath</h3><p>IMAP, POP3, SMTP, STARTTLS, OAuth2, MIME, HTML cleaning, search, threading, filters, tags, contacts, local calendars and iTIP invitations. The CLI exposes it all; the GUI makes it comfortable.</p></div>
+        </article>
+        <article class="feature">
+          <div class="ico" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 3l7 4v5c0 4.5-3 7.5-7 9-4-1.5-7-4.5-7-9V7z"/><path d="M9 12l2 2 4-4"/></svg></div>
+          <div><h3>Quietly private by default</h3><p>Passwords stay in the OS keychain, never on disk. Remote images are blocked until you ask, HTML is sanitized, and accounts use your own OAuth client when you sign in to Google or Microsoft.</p></div>
+        </article>
+        <article class="feature">
+          <div class="ico" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M4 5h16v14H4z"/><path d="M8 10l-2 2 2 2M16 10l2 2-2 2M13 8l-2 8"/></svg></div>
+          <div><h3>One engine, three front ends</h3><p>Desktop GUI, terminal UI and a scriptable <code>bya</code> CLI share the same profile and settings. Read mail in the terminal on a server, then open the same account on your desktop.</p></div>
+        </article>
+      </div>
+    </div>
+  </section>
+
+  <section class="showcase" aria-label="Interface preview">
+    <div class="wrap">
+      <div>
+        <p class="section-label">The window</p>
+        <h2>Built around the way you read mail.</h2>
+        <ul class="mini-list">
+          <li><b>Accounts sidebar.</b> Every account expands with its own folders and unread counts.</li>
+          <li><b>Thunderbird-style list.</b> Clickable, sortable columns for Correspondent, Subject and Date; drag the borders to resize.</li>
+          <li><b>Compact reader.</b> From, To, Subject and Tags in tight rows, with Reply, Forward, Archive, Spam, Delete and a More menu right at hand.</li>
+          <li><b>Day and night.</b> Soft Daylight for daytime reading; a subdued dark theme for late sessions.</li>
+        </ul>
+      </div>
+      <div>
+        <img src="assets/app-preview.svg" alt="Close-up of the Bya Mail three-pane layout with the soft daylight theme.">
+        <p class="caption">Soft Daylight theme · mock mail shown for illustration.</p>
+      </div>
+    </div>
+  </section>
+
+  <section id="speed">
+    <div class="wrap">
+      <div class="bench-head">
+        <div class="section-head">
+          <p class="section-label">Benchmark</p>
+          <h2>Measured, not promised.</h2>
+        </div>
+        <p>Opening a generated Inbox of 5,000 complex messages (43.6 MiB mbox, attachments, HTML, nested multipart) with warm caches. Apple M4 Pro, 48 GB, macOS 27.2.1. Median of 5 runs.</p>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th scope="col">Metric</th><th scope="col">Bya Mail</th><th scope="col">Thunderbird 162.0</th></tr></thead>
+          <tbody>
+            <tr><td>Window with the Inbox</td><td class="win">0.25 s</td><td>0.78 s</td></tr>
+            <tr><td>Ready (CPU settled)</td><td class="win">0.26 s</td><td>1.75 s</td></tr>
+            <tr><td>Memory when ready (footprint)</td><td class="win">185 MiB</td><td>750 MiB</td></tr>
+            <tr><td>Memory at 90 s (footprint)</td><td class="win">72 MiB</td><td>510 MiB</td></tr>
+            <tr><td>Idle CPU, 60–90 s after launch</td><td class="win">0.1%</td><td>0.4%</td></tr>
+            <tr><td>Disk written by 90 s</td><td class="win">0.0 MiB</td><td>1.1 MiB</td></tr>
+            <tr><td>Processes</td><td class="win">1</td><td>5</td></tr>
+            <tr><td>App bundle on disk</td><td class="win">20.8 MiB</td><td>554.8 MiB</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="bench-foot">
+        <span>Reproduce it yourself: <code>python3 bench/bench.py</code></span>
+        <a href="https://github.com/ifoundhim/Bya_Email_Rust/blob/main/bench/results/2026-12-15-1706.md">Raw samples and method</a>
+      </div>
+    </div>
+  </section>
+
+  <section class="arch" id="architecture">
+    <div class="wrap">
+      <div class="arch-grid">
+        <div>
+          <img src="assets/architecture.svg" alt="Diagram: desktop GUI, terminal UI and CLI share bya-app, which uses bya-core, bya-store, bya-mime, bya-proto and bya-calendar; mail lives in a Maildir profile and secrets in the OS keychain.">
+        </div>
+        <div>
+          <p class="section-label">Under the hood</p>
+          <h2>A clean Rust workspace.</h2>
+          <p style="color: var(--muted); font-size: 15.5px; margin: 0;">No single giant binary crate: shared types, storage, parsing and protocols are separate libraries you can test, reuse and reason about.</p>
+          <ul class="crate-list">
+            <li><code>bya-core</code><span>accounts, flags, tags, filters, threads, search syntax</span></li>
+            <li><code>bya-store</code><span>Maildir, scoped folders, Gloda search, CONDSTORE</span></li>
+            <li><code>bya-mime</code><span>MIME parsing/building, RFC 2047, safe HTML</span></li>
+            <li><code>bya-proto</code><span>IMAP, POP3, SMTP, OAuth2, CalDAV</span></li>
+            <li><code>bya-calendar</code><span>iCalendar, recurrence, time zones, iTIP</span></li>
+            <li><code>bya-app</code>, <code>bya-cli</code>, <code>bya-gui</code><span>service layer and the three front ends</span></li>
+          </ul>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="start" id="start">
+    <div class="wrap start-grid">
+      <div class="section-head">
+        <p class="section-label">Quick start</p>
+        <h2>From clone to inbox in a minute.</h2>
+        <ul>
+          <li>Rust toolchain (pinned in <code>rust-toolchain.toml</code>)</li>
+          <li>macOS, Linux or Windows · GPUI app bundle for macOS</li>
+          <li>Optional: import your Thunderbird profile on first run</li>
+        </ul>
+      </div>
+      <div class="terminal">
+        <div class="term-bar">
+          <span>shell</span>
+          <button class="copy" type="button" data-copy="#build-cmd">Copy</button>
+        </div>
+        <pre id="build-cmd"><span class="c"># clone and build</span>
+<span class="cmd">git clone https://github.com/ifoundhim/Bya_Email_Rust.git</span>
+<span class="cmd">cd Bya_Email_Rust</span>
+<span class="cmd">cargo build --release</span>
+
+<span class="c"># macOS app bundle</span>
+<span class="cmd">./scripts/build-app.sh</span>
+<span class="cmd">open "target/release/Bya Mail.app"</span>
+
+<span class="c"># or run the CLI / terminal UI</span>
+<span class="cmd">./target/release/bya import-thunderbird</span>
+<span class="cmd">./target/release/bya tui</span></pre>
+        <div class="term-foot">
+          <span>Tests: <code>cargo test --workspace</code></span>
+          <a href="https://github.com/ifoundhim/Bya_Email_Rust#build--test">Full build &amp; usage guide</a>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <div class="foot-top">
+      <div class="brand" style="font-size:15px;"><img src="assets/icon-256.png" alt="" style="width:24px;height:24px;"><span style="font-size:18px;">Bya Mail</span></div>
+      <div class="foot-links">
+        <a href="https://github.com/ifoundhim/Bya_Email_Rust">GitHub</a>
+        <a href="https://github.com/ifoundhim/Bya_Email_Rust/blob/main/LICENSE">MPL-2.0 License</a>
+        <a href="https://github.com/ifoundhim/Bya_Email_Rust/blob/main/docs/ARCHITECTURE.md">Architecture</a>
+        <a href="https://github.com/ifoundhim/Bya_Email_Rust/blob/main/NOTICE">Credits &amp; attribution</a>
+      </div>
+    </div>
+    <p>Bya Mail is an independent open-source project, forked from Rustbird and not affiliated with or endorsed by Mozilla. Thunderbird is a trademark of the Mozilla Foundation, used only to describe compatibility and to credit the mailnews sources in NOTICE. The interface mockup uses fictional example addresses.</p>
+  </div>
+</footer>
+
+<script>
+  const btn = document.querySelector('.copy');
+  if (btn) {
+    btn.addEventListener('click', async () => {
+      const text = document.querySelector(btn.dataset.copy).innerText.replace(/^#.*$/gm, '').replace(/^\s+|\s+$/g, '');
+      try {
+        await navigator.clipboard.writeText(text);
+        btn.textContent = 'Copied';
+        setTimeout(() => { btn.textContent = 'Copy'; }, 1800);
+      } catch (e) {
+        btn.textContent = 'Select manually';
+      }
+    });
+  }
+</script>
+</body>
+</html>

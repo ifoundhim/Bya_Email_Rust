@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Bya Mail
+GenericName=Mail Client
+Comment=Read and write mail, manage calendars
+Exec=bya-gui
+Icon=com.byamail.ByaMail
+Terminal=false
+Categories=Network;Email;Office;
+Keywords=mail;email;imap;smtp;calendar;
+StartupWMClass=com.byamail.ByaMail
