@@ -353,6 +353,10 @@ fn main() -> ExitCode {
                 print!("{}", HELP);
                 return ExitCode::SUCCESS;
             }
+            "--version" | "-V" => {
+                println!("bya {} (Bya Mail)", env!("CARGO_PKG_VERSION"));
+                return ExitCode::SUCCESS;
+            }
             other => {
                 rest.push(other.to_string());
                 i += 1;

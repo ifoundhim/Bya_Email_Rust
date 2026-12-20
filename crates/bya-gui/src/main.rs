@@ -8430,8 +8430,31 @@ fn main() {
     let mut profile_arg: Option<PathBuf> = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
-        if a == "--profile" {
-            profile_arg = args.next().map(PathBuf::from);
+        match a.as_str() {
+            "--profile" => profile_arg = args.next().map(PathBuf::from),
+            "--help" | "-h" => {
+                println!(
+                    "Bya Mail {} — desktop mail client\n\nUSAGE:\n  bya-gui [--profile DIR]\n\nOPTIONS:\n  --profile DIR   use DIR as profile (default $BYA_HOME or ~/.bya)\n  -h, --help      show this help\n  -V, --version   show version\n\nENV: BYA_HOME (profile dir, default ~/.bya)",
+                    env!("CARGO_PKG_VERSION")
+                );
+                return;
+            }
+            "--version" | "-V" => {
+                println!("bya-gui {} (Bya Mail)", env!("CARGO_PKG_VERSION"));
+                return;
+            }
+            _ => {}
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let has_display = std::env::var("DISPLAY").is_ok_and(|v| !v.is_empty())
+            || std::env::var("WAYLAND_DISPLAY").is_ok_and(|v| !v.is_empty());
+        if !has_display {
+            eprintln!(
+                "Bya Mail needs a graphical display (X11 or Wayland). Run `bya-gui --help` for usage."
+            );
+            std::process::exit(2);
         }
     }
     let profile_dir = resolve_profile_dir(profile_arg.as_deref());
