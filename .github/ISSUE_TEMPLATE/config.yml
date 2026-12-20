@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Usage question or general discussion
+    url: https://github.com/ifoundhim/Bya_Email_Rust/discussions
+    about: Ask for help, share your setup, or discuss ideas with the community.
+  - name: Report a security vulnerability privately
+    url: https://github.com/ifoundhim/Bya_Email_Rust/security/advisories/new
+    about: Please do not disclose security issues in public. Use a private advisory.
+  - name: Website and documentation
+    url: https://ifoundhim.github.io/Bya_Email_Rust/
+    about: Overview, benchmark, build instructions and architecture.

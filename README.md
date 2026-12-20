@@ -41,6 +41,15 @@ is not ported.
 
 **Trademark note:** Bya Mail is an independent project and is not affiliated with or endorsed by Mozilla. "Thunderbird" is a trademark of the Mozilla Foundation, used here only to describe compatibility and the `mailnews/` sources credited in [NOTICE](NOTICE).
 
+## Feedback & support
+
+- **Found a bug?** Open an [issue](https://github.com/ifoundhim/Bya_Email_Rust/issues/new/choose) with the bug report form.
+- **Question, setup help or idea?** Start a [Discussion](https://github.com/ifoundhim/Bya_Email_Rust/discussions).
+- **Security issue?** Report it privately via [GitHub Security Advisories](https://github.com/ifoundhim/Bya_Email_Rust/security/advisories/new) — see [SECURITY.md](SECURITY.md).
+- **Contributing?** Read [CONTRIBUTING.md](CONTRIBUTING.md).
+
+Please do not post passwords, OAuth tokens, private email addresses, or raw mailbox contents in issues or discussions.
+
 ## Benchmark
 
 Opening a generated Inbox of 5,000 complex messages (43.6 MiB mbox;

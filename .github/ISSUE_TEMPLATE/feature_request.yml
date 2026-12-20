@@ -1,0 +1,49 @@
+name: Feature request
+description: Suggest an improvement or a new capability for Bya Mail.
+title: "[Feature] "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem would this solve?
+      description: Describe the workflow or limitation you ran into.
+      placeholder: I often need to...
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: How would you like Bya Mail to behave? Alternatives are welcome too.
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Desktop GUI
+        - Command line (CLI)
+        - Terminal UI (TUI)
+        - Mail sync / protocols
+        - Composition / sending
+        - Thunderbird import
+        - Calendar / contacts
+        - Performance / footprint
+        - Documentation / website
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Extra context
+      description: Optional links, related Thunderbird behaviour, or alternatives you considered.
+  - type: checkboxes
+    id: confirm
+    attributes:
+      label: Before submitting
+      options:
+        - label: I searched existing issues and discussions for this idea.
+          required: true
