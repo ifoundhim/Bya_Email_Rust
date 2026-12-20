@@ -16,6 +16,8 @@ on:
 
 permissions:
   contents: write
+  id-token: write
+  attestations: write
 
 env:
   CARGO_TERM_COLOR: always
@@ -93,6 +95,11 @@ jobs:
           cp "$out/bya-gui.exe" "$out/bya.exe" LICENSE NOTICE "dist/$name/"
           (cd dist && 7z a -tzip -bso0 "$name.zip" "$name")
           rm -rf "dist/$name"
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*
 
       - uses: actions/upload-artifact@v4
         with:
