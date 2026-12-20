@@ -22,7 +22,7 @@
 #
 # Produces, for VERSION from Cargo.toml, an optional -LABEL and each
 # ARCH (arm64, x86_64; --arch builds only one):
-#   Bya Mail-VERSION[-LABEL]-macos-ARCH.zip          stapled Bya Mail.app
+#   Bya.Mail-VERSION[-LABEL]-macos-ARCH.zip          stapled Bya Mail.app
 #   bya-cli-VERSION[-LABEL]-macos-ARCH.tar.gz   the app's signed CLI
 #   SHA256SUMS-macos.txt
 # --skip-notarize stops after a local Developer ID export (not uploaded,
@@ -186,7 +186,7 @@ finish() {
     lipo -archs "$out/Contents/MacOS/bya-gui" | sed 's/^/    arch: /'
 
     echo "==> Packaging $arch"
-    ditto -c -k --keepParent "$out" "$DIST/Bya Mail-$NAME-macos-$arch.zip"
+    ditto -c -k --keepParent "$out" "$DIST/Bya.Mail-$NAME-macos-$arch.zip"
     tar -C "$out/Contents/Helpers" -czf "$DIST/bya-cli-$NAME-macos-$arch.tar.gz" bya
 }
 

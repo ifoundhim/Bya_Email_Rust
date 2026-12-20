@@ -76,7 +76,7 @@ jobs:
       - name: Package (Linux)
         if: runner.os == 'Linux'
         run: |
-          name="Bya Mail-${{ steps.name.outputs.name }}-${{ matrix.platform }}"
+          name="Bya.Mail-${{ steps.name.outputs.name }}-${{ matrix.platform }}"
           out="target/${{ matrix.target }}/release"
           mkdir -p "dist/$name"
           cp "$out/bya-gui" "$out/bya" "dist/$name/"
@@ -89,7 +89,7 @@ jobs:
         if: runner.os == 'Windows'
         shell: bash
         run: |
-          name="Bya Mail-${{ steps.name.outputs.name }}-${{ matrix.platform }}"
+          name="Bya.Mail-${{ steps.name.outputs.name }}-${{ matrix.platform }}"
           out="target/${{ matrix.target }}/release"
           mkdir -p "dist/$name"
           cp "$out/bya-gui.exe" "$out/bya.exe" LICENSE NOTICE "dist/$name/"

@@ -56,7 +56,7 @@ distribution pipeline a hand-made archive, once per architecture:
 
    | File | Contents |
    |---|---|
-   | `Bya Mail-<ver>-macos-<arch>.zip` | `Bya Mail.app`, notarization ticket stapled (CLI included in `Contents/Helpers`) |
+   | `Bya.Mail-<ver>-macos-<arch>.zip` | `Bya Mail.app`, notarization ticket stapled (CLI included in `Contents/Helpers`) |
    | `bya-cli-<ver>-macos-<arch>.tar.gz` | the same signed, notarized `bya` binary on its own |
    | `SHA256SUMS-macos.txt` | checksums |
 
@@ -93,8 +93,8 @@ distribution pipeline a hand-made archive, once per architecture:
 
    | File (from CI) | Contents |
    |---|---|
-   | `Bya Mail-<ver>-linux-<arch>.tar.gz` | `bya-gui`, `bya` CLI, desktop entry + icon, `install.sh` (installs to `~/.local`) |
-   | `Bya Mail-<ver>-windows-x86_64.zip` | `bya-gui.exe`, `bya.exe` |
+   | `Bya.Mail-<ver>-linux-<arch>.tar.gz` | `bya-gui`, `bya` CLI, desktop entry + icon, `install.sh` (installs to `~/.local`) |
+   | `Bya.Mail-<ver>-windows-x86_64.zip` | `bya-gui.exe`, `bya.exe` |
    | `SHA256SUMS-linux-windows.txt` | checksums |
 
    with Linux `<arch>` = `x86_64` and `arm64`.
