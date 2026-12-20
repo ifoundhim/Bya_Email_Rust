@@ -13,6 +13,8 @@
 <p align="center">
   <a href="https://ifoundhim.github.io/Bya_Email_Rust/"><strong>Website</strong></a>
   &nbsp;·&nbsp;
+  <a href="https://ifoundhim.github.io/Bya_Email_Rust/benchmark.html"><strong>Benchmark dashboard</strong></a>
+  &nbsp;·&nbsp;
   <a href="#benchmark">Benchmark</a>
   &nbsp;·&nbsp;
   <a href="#coverage">Coverage</a>
@@ -81,6 +83,7 @@ Both apps are measured the same way from outside by
 with `proc_pid_rusage` every 250 ms, "ready" is the first 2 s after the
 window with < 10 % of a core in use, quit is a quit Apple event to that
 pid. Raw samples: [`bench/results/2026-12-15-1706.md`](bench/results/2026-12-15-1706.md).
+Interactive charts and ratios: **[benchmark dashboard](https://ifoundhim.github.io/Bya_Email_Rust/benchmark.html)**.
 Reproduce with `python3 bench/bench.py` (or `--quick` for a smoke test).
 
 ## Coverage

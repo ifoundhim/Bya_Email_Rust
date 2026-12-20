@@ -1,0 +1,653 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Benchmark dashboard — Bya Mail vs Thunderbird</title>
+<meta name="description" content="Interactive benchmark dashboard: Bya Mail 0.1.0 vs Thunderbird 162.0 on speed, memory, app size and efficiency, measured on the same 5,000-message inbox.">
+<meta name="theme-color" content="#f5f2ec">
+<meta property="og:title" content="Bya Mail vs Thunderbird — benchmark dashboard">
+<meta property="og:description" content="0.25 s vs 0.78 s to open. 20.8 MiB vs 554.8 MiB on disk. 72 MiB vs 510 MiB at 90 s. Numbers, charts and method.">
+<meta property="og:type" content="website">
+<meta property="og:image" content="assets/app-preview.svg">
+<link rel="icon" type="image/png" href="assets/favicon.png">
+<style>
+  :root {
+    --paper: #f5f2ec;
+    --surface: #fbf9f4;
+    --sidebar: #eae6de;
+    --ink: #33302b;
+    --muted: #746d61;
+    --line: #d8d2c6;
+    --line-strong: #b9b1a3;
+    --accent: #4f7ea8;
+    --accent-deep: #3c658a;
+    --tb: #b9a98f;
+    --tb-deep: #8f7d62;
+    --night: #232a34;
+    --night-ink: #f3efe7;
+    --night-muted: #aeb5bf;
+    --display: "Iowan Old Style", "Palatino Linotype", Palatino, "Book Antiqua", Georgia, serif;
+    --body: "Avenir Next", "Segoe UI", system-ui, -apple-system, sans-serif;
+    --mono: "SF Mono", ui-monospace, Menlo, Consolas, monospace;
+    --wrap: 1160px;
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0; background: var(--paper); color: var(--ink);
+    font-family: var(--body); font-size: 17px; line-height: 1.6;
+    -webkit-font-smoothing: antialiased;
+  }
+  img { max-width: 100%; display: block; }
+  a { color: var(--accent-deep); text-decoration-thickness: 1px; text-underline-offset: 3px; }
+  a:hover { color: var(--ink); }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; border-radius: 3px; }
+  .wrap { width: min(var(--wrap), calc(100% - 48px)); margin: 0 auto; }
+  .skip { position: absolute; left: -999px; top: 8px; background: var(--surface); padding: 10px 14px; z-index: 100; }
+  .skip:focus { left: 12px; }
+
+  .site-head {
+    position: sticky; top: 0; z-index: 50;
+    background: color-mix(in srgb, var(--paper) 92%, transparent);
+    backdrop-filter: blur(12px);
+    border-bottom: 1px solid var(--line);
+  }
+  .site-head .wrap { display: flex; align-items: center; justify-content: space-between; gap: 16px; height: 64px; }
+  .brand { display: flex; align-items: center; gap: 11px; color: var(--ink); text-decoration: none; font-weight: 700; }
+  .brand img { width: 30px; height: 30px; border-radius: 8px; }
+  .brand span { font-family: var(--display); font-size: 21px; }
+  .nav { display: flex; align-items: center; gap: 22px; font-size: 14px; }
+  .nav a { color: var(--muted); text-decoration: none; }
+  .nav a:hover, .nav a.active { color: var(--ink); }
+  .nav a.active { border-bottom: 2px solid var(--accent); padding-bottom: 2px; }
+  .nav .gh { border: 1px solid var(--line-strong); border-radius: 999px; padding: 6px 14px; color: var(--ink); font-weight: 600; }
+  .nav .gh:hover { background: var(--surface); border-color: var(--ink); }
+
+  h1, h2, h3 { font-family: var(--display); font-weight: 600; letter-spacing: -0.025em; }
+  h1 { font-size: clamp(42px, 5.6vw, 72px); line-height: 1.02; letter-spacing: -0.035em; margin: 0 0 22px; max-width: 12ch; }
+  h2 { font-size: clamp(28px, 3vw, 38px); line-height: 1.08; margin: 0 0 8px; }
+  h3 { font-size: 18px; line-height: 1.25; margin: 0; letter-spacing: -0.01em; }
+
+  .hero { padding: 72px 0 54px; }
+  .kicker { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; color: var(--muted); margin-bottom: 20px; }
+  .kicker i { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); }
+  .lead { font-size: 19px; line-height: 1.55; color: #554f45; margin: 0 0 22px; max-width: 68ch; }
+  .meta-line { display: flex; flex-wrap: wrap; gap: 8px 20px; font-size: 13px; color: var(--muted); }
+  .meta-line span { display: inline-flex; align-items: center; gap: 8px; }
+  .meta-line span + span::before { content: ""; width: 4px; height: 4px; border-radius: 50%; background: var(--line-strong); display: inline-block; }
+
+  .big-four { border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); margin-bottom: 54px; }
+  .big-four .wrap { display: grid; grid-template-columns: repeat(4, 1fr); }
+  .stat { padding: 26px 22px; border-left: 1px solid var(--line); }
+  .stat:first-child { border-left: 0; padding-left: 0; }
+  .stat strong { display: block; font-family: var(--display); font-weight: 600; font-size: 42px; line-height: 1; letter-spacing: -0.035em; margin-bottom: 7px; color: var(--accent-deep); }
+  .stat b { display: block; font-size: 14px; font-weight: 700; color: var(--ink); margin-bottom: 4px; }
+  .stat span { display: block; font-size: 12.5px; color: var(--muted); line-height: 1.45; }
+
+  .dash-toolbar { display: flex; justify-content: space-between; align-items: end; gap: 24px; flex-wrap: wrap; margin-bottom: 26px; }
+  .dash-toolbar p { margin: 0; color: var(--muted); font-size: 14px; max-width: 46ch; }
+  .filters { display: flex; flex-wrap: wrap; gap: 8px; }
+  .filter {
+    appearance: none; border: 1px solid var(--line-strong); background: var(--surface);
+    color: var(--ink); border-radius: 999px; padding: 7px 14px; font: 600 13px var(--body);
+    cursor: pointer; transition: background .15s ease, border-color .15s ease;
+  }
+  .filter:hover { border-color: var(--ink); }
+  .filter[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .filter small { font-weight: 500; opacity: .72; margin-left: 4px; }
+
+  .metric-group { margin-bottom: 42px; }
+  .metric-group[hidden] { display: none; }
+  .group-head { display: flex; align-items: baseline; gap: 16px; flex-wrap: wrap; margin-bottom: 16px; padding-top: 16px; border-top: 1px solid var(--line-strong); }
+  .group-head p { margin: 0; font-size: 14px; color: var(--muted); }
+  .count { display: inline-block; margin-left: 8px; font-size: 11px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; color: var(--accent-deep); background: color-mix(in srgb, var(--accent) 10%, transparent); border-radius: 999px; padding: 2px 8px; vertical-align: 1px; }
+  .metric-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+  .metric {
+    background: var(--surface); border: 1px solid var(--line); border-radius: 14px;
+    padding: 20px 22px 22px; min-width: 0;
+  }
+  .metric-head { display: flex; justify-content: space-between; align-items: start; gap: 14px; margin-bottom: 4px; }
+  .ratio {
+    flex: none; font-size: 12px; font-weight: 700; color: var(--accent-deep);
+    background: color-mix(in srgb, var(--accent) 11%, transparent);
+    border-radius: 999px; padding: 4px 10px; white-space: nowrap;
+  }
+  .metric-note { margin: 0 0 18px; font-size: 12.5px; color: var(--muted); min-height: 2.6em; }
+  .bars { display: grid; gap: 11px; }
+  .bar-row { display: grid; gap: 5px; }
+  .bar-label { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; font-size: 12.5px; color: var(--muted); }
+  .bar-label span { display: inline-flex; align-items: center; gap: 7px; }
+  .bar-label b { font-weight: 700; color: var(--ink); font-variant-numeric: tabular-nums; }
+  .key { width: 8px; height: 8px; border-radius: 2px; display: inline-block; }
+  .bya-key { background: var(--accent); }
+  .tb-key { background: var(--tb); }
+  .bar-track { height: 10px; background: #ece7dd; border-radius: 999px; overflow: hidden; }
+  .bar { height: 100%; border-radius: 999px; min-width: 2px; }
+  .bar.bya { background: var(--accent); }
+  .bar.tb { background: var(--tb); }
+  .scale-note { margin: 4px 0 40px; font-size: 12.5px; color: var(--muted); }
+
+  .table-section { padding: 64px 0 0; }
+  .table-wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: 14px; background: var(--surface); }
+  table { width: 100%; border-collapse: collapse; font-size: 14px; min-width: 660px; }
+  th, td { text-align: left; padding: 12px 18px; border-bottom: 1px solid var(--line); }
+  tr:last-child td { border-bottom: 0; }
+  thead th { font-size: 11.5px; color: var(--muted); font-weight: 700; letter-spacing: .04em; background: var(--sidebar); }
+  th:not(:first-child), td:not(:first-child) { text-align: right; font-variant-numeric: tabular-nums; }
+  td:first-child { color: #4d473e; }
+  td.win { font-weight: 700; color: var(--ink); }
+  td.win::after { content: "  ●"; color: var(--accent); font-size: 9px; vertical-align: 1px; }
+  td.ratio-cell { color: var(--accent-deep); font-weight: 600; }
+  .table-note { display: flex; justify-content: space-between; gap: 16px; flex-wrap: wrap; font-size: 12.5px; color: var(--muted); margin-top: 12px; }
+
+  .method { padding: 72px 0 90px; }
+  .method-grid { display: grid; grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.1fr); gap: 54px; align-items: start; }
+  .method-grid > *, .metric > * { min-width: 0; }
+  .method p { color: var(--muted); font-size: 15px; margin: 0 0 14px; max-width: 56ch; }
+  .method code { font-family: var(--mono); font-size: 12.5px; background: var(--sidebar); padding: 1px 5px; border-radius: 4px; }
+  .method ul { margin: 0; padding: 0; list-style: none; border-top: 1px solid var(--line); }
+  .method li { padding: 10px 0; border-bottom: 1px solid var(--line); font-size: 14px; color: #4d473e; display: flex; justify-content: space-between; gap: 16px; }
+  .method li b { color: var(--ink); font-weight: 600; }
+  .terminal { background: var(--night); color: var(--night-ink); border-radius: 16px; border: 1px solid #343d4a; overflow: hidden; }
+  .term-bar { display: flex; align-items: center; justify-content: space-between; padding: 13px 18px; border-bottom: 1px solid #343d4a; font-size: 12px; color: var(--night-muted); }
+  .term-bar span { font-family: var(--mono); }
+  .copy { background: transparent; border: 1px solid #4b5664; color: var(--night-muted); font: 600 11.5px var(--body); padding: 5px 10px; border-radius: 7px; cursor: pointer; }
+  .copy:hover { border-color: #93a0af; color: var(--night-ink); }
+  pre { margin: 0; padding: 20px 22px; overflow-x: auto; font-family: var(--mono); font-size: 12.5px; line-height: 1.75; }
+  pre .c { color: #8e99a7; }
+  pre .cmd { color: #d7e6f4; }
+  .term-foot { border-top: 1px solid #343d4a; padding: 12px 18px; font-size: 12px; color: var(--night-muted); display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+  .term-foot a { color: #b9d5ef; }
+
+  footer { border-top: 1px solid var(--line); padding: 34px 0 46px; font-size: 13px; color: var(--muted); }
+  .foot-top { display: flex; justify-content: space-between; gap: 24px; flex-wrap: wrap; margin-bottom: 16px; }
+  .foot-links { display: flex; gap: 20px; flex-wrap: wrap; }
+  footer p { margin: 0; max-width: 82ch; line-height: 1.6; }
+
+  @media (max-width: 900px) {
+    .big-four .wrap { grid-template-columns: repeat(2, 1fr); }
+    .stat { padding: 22px 0; border-left: 0; }
+    .stat:nth-child(even) { padding-left: 26px; border-left: 1px solid var(--line); }
+    .stat:nth-child(n+3) { border-top: 1px solid var(--line); }
+    .metric-grid { grid-template-columns: 1fr; }
+    .method-grid { grid-template-columns: 1fr; gap: 36px; }
+  }
+  @media (max-width: 600px) {
+    body { font-size: 16px; }
+    .wrap { width: min(var(--wrap), calc(100% - 32px)); }
+    .nav a:not(.gh) { display: none; }
+    .hero { padding-top: 48px; }
+    .stat strong { font-size: 34px; }
+    .metric { padding: 18px; }
+    .metric-head { flex-direction: column; align-items: start; gap: 6px; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    html { scroll-behavior: auto; }
+    .filter { transition: none; }
+  }
+</style>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+
+<header class="site-head">
+  <div class="wrap">
+    <a class="brand" href="index.html" aria-label="Bya Mail home">
+      <img src="assets/icon-256.png" alt="">
+      <span>Bya Mail</span>
+    </a>
+    <nav class="nav" aria-label="Primary">
+      <a href="index.html#features">Features</a>
+      <a class="active" aria-current="page" href="benchmark.html">Benchmark</a>
+      <a href="index.html#architecture">Architecture</a>
+      <a href="index.html#start">Build</a>
+      <a class="gh" href="https://github.com/ifoundhim/Bya_Email_Rust">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<main id="main">
+  <section class="hero">
+    <div class="wrap">
+      <div class="kicker"><i></i> Benchmark dashboard · Bya Mail 0.1.0 vs Thunderbird 162.0</div>
+      <h1>Same inbox. A fraction of the weight.</h1>
+      <p class="lead">Both apps opened the same generated Inbox of 5,000 complex messages on the same machine, measured from outside with one harness. Below are the medians of five warm-cache runs — speed to open, memory over time, disk footprint and idle cost.</p>
+      <div class="meta-line">
+        <span>Apple M4 Pro · 48 GB</span>
+        <span>macOS 27.2.1</span>
+        <span>Run 2026-12-15</span>
+        <span>Median of 5 runs</span>
+      </div>
+    </div>
+  </section>
+
+  <div class="big-four" aria-label="Headline ratios">
+    <div class="wrap">
+      <div class="stat"><strong>3.1×</strong><b>faster to window</b><span>0.25 s vs 0.78 s</span></div>
+      <div class="stat"><strong>26.7×</strong><b>smaller app bundle</b><span>20.8 MiB vs 554.8 MiB</span></div>
+      <div class="stat"><strong>7.0×</strong><b>less memory at 90 s</b><span>72 MiB vs 510 MiB footprint</span></div>
+      <div class="stat"><strong>5×</strong><b>fewer processes</b><span>1 native process vs 5</span></div>
+    </div>
+  </div>
+
+  <section id="dashboard" aria-labelledby="dash-title">
+    <div class="wrap">
+      <div class="dash-toolbar">
+        <div>
+          <h2 id="dash-title">The dashboard</h2>
+          <p>Every bar is scaled to the larger value in its own metric. Shorter is better in all of these comparisons.</p>
+        </div>
+        <div class="filters" role="group" aria-label="Filter metrics by category">
+          <button class="filter" type="button" data-filter="all" aria-pressed="true">All <small>15</small></button>
+          <button class="filter" type="button" data-filter="speed" aria-pressed="false">Speed <small>4</small></button>
+          <button class="filter" type="button" data-filter="memory" aria-pressed="false">Memory <small>5</small></button>
+          <button class="filter" type="button" data-filter="size" aria-pressed="false">Size <small>3</small></button>
+          <button class="filter" type="button" data-filter="efficiency" aria-pressed="false">Efficiency <small>3</small></button>
+        </div>
+      </div>
+
+      <div class="metric-group" data-group="speed">
+        <div class="group-head">
+          <h2>Speed</h2>
+          <p>Time from launch to a usable window — plus a clean quit. <span class="count">4 metrics</span></p>
+        </div>
+        <div class="metric-grid">
+        <article class="metric" data-cat="speed">
+          <div class="metric-head">
+            <h3>Window with the Inbox</h3>
+            <span class="ratio">3.1× faster</span>
+          </div>
+          <p class="metric-note">Launch until the first on-screen, normal-layer window.</p>
+          <div class="bars">
+            <div class="bar-row">
+              <div class="bar-label"><span><i class="key bya-key"></i>Bya Mail</span><b>0.25 s</b></div>
+              <div class="bar-track"><div class="bar bya" style="width:32.3%"></div></div>
+            </div>
+            <div class="bar-row">
+              <div class="bar-label"><span><i class="key tb-key"></i>Thunderbird 162.0</span><b>0.78 s</b></div>
+              <div class="bar-track"><div class="bar tb" style="width:100.0%"></div></div>
+            </div>
+          </div>
+        </article>
+        <article class="metric" data-cat="speed">
+          <div class="metric-head">
+            <h3>Ready (CPU settled)</h3>
+            <span class="ratio">6.9× faster</span>
+          </div>
+          <p class="metric-note">Start of the first quiet 2 s after the window appears.</p>
+          <div class="bars">
+            <div class="bar-row">
+              <div class="bar-label"><span><i class="key bya-key"></i>Bya Mail</span><b>0.26 s</b></div>
+              <div class="bar-track"><div class="bar bya" style="width:14.6%"></div></div>
+            </div>
+            <div class="bar-row">
+              <div class="bar-label"><span><i class="key tb-key"></i>Thunderbird 162.0</span><b>1.75 s</b></div>
+              <div class="bar-track"><div class="bar tb" style="width:100.0%"></div></div>
+            </div>
+          </div>
+        </article>
+        <article class="metric" data-cat="speed">
+          <div class="metric-head">
+            <h3>CPU time until ready</h3>
+            <span class="ratio">3.3× less CPU</span>
+          </div>
+          <p class="metric-note">Total user + system CPU used by the whole process tree.</p>
+          <div class="bars">
+            <div class="bar-row">
+              <div class="bar-label"><span><i class="key bya-key"></i>Bya Mail</span><b>0.67 s</b></div>
+              <div class="bar-track"><div class="bar bya" style="width:30.0%"></div></div>
+            </div>
+            <div class="bar-row">
+              <div class="bar-label"><span><i class="key tb-key"></i>Thunderbird 162.0</span><b>2.24 s</b></div>
+              <div class="bar-track"><div class="bar tb" style="width:100.0%"></div></div>
+            </div>
+          </div>
+        </article>
+        <article class="metric" data-cat="speed">
+          <div class="metric-head">
+            <h3>Quit</h3>
+            <span class="ratio">3.1× faster</span>
+          </div>
+          <p class="metric-note">Time from the quit event until every process is gone.</p>
+          <div class="bars">
+            <div class="bar-row">
+              <div class="bar-label"><span><i class="key bya-key"></i>Bya Mail</span><b>0.03 s</b></div>
+              <div class="bar-track"><div class="bar bya" style="width:32.2%"></div></div>
+            </div>
+            <div class="bar-row">
+              <div class="bar-label"><span><i class="key tb-key"></i>Thunderbird 162.0</span><b>0.09 s</b></div>
+              <div class="bar-track"><div class="bar tb" style="width:100.0%"></div></div>
+            </div>
+          </div>
+        </article>
+        </div>
+      </div>
+      <div class="metric-group" data-group="memory">
+        <div class="group-head">
+          <h2>Memory</h2>
+          <p>Footprint and RSS across the whole process tree, not just the main window. <span class="count">5 metrics</span></p>
+        </div>
+        <div class="metric-grid">
+        <article class="metric" data-cat="memory">
+          <div class="metric-head">
+            <h3>Memory when ready (footprint)</h3>
+            <span class="ratio">4.1× less memory</span>
+          </div>
+          <p class="metric-note">Physical footprint of all processes at the ready mark.</p>
+          <div class="bars">
+            <div class="bar-row">
+              <div class="bar-label"><span><i class="key bya-key"></i>Bya Mail</span><b>185 MiB</b></div>
+              <div class="bar-track"><div class="bar bya" style="width:24.6%"></div></div>
+            </div>
+            <div class="bar-row">
+              <div class="bar-label"><span><i class="key tb-key"></i>Thunderbird 162.0</span><b>750 MiB</b></div>
+              <div class="bar-track"><div class="bar tb" style="width:100.0%"></div></div>
+            </div>
+          </div>
+        </article>
+        <article class="metric" data-cat="memory">
+          <div class="metric-head">
+            <h3>Memory at 90 s (footprint)</h3>
+            <span class="ratio">7.0× less memory</span>
+          </div>
+          <p class="metric-note">What Activity Monitor shows as Memory after 90 seconds.</p>
+          <div class="bars">
+            <div class="bar-row">
+              <div class="bar-label"><span><i class="key bya-key"></i>Bya Mail</span><b>72 MiB</b></div>
+              <div class="bar-track"><div class="bar bya" style="width:14.2%"></div></div>
+            </div>
+            <div class="bar-row">
+              <div class="bar-label"><span><i class="key tb-key"></i>Thunderbird 162.0</span><b>510 MiB</b></div>
+              <div class="bar-track"><div class="bar tb" style="width:100.0%"></div></div>
+            </div>
+          </div>
+        </article>
+        <article class="metric" data-cat="memory">
+          <div class="metric-head">
+            <h3>Peak memory (footprint)</h3>
+            <span class="ratio">4.0× less memory</span>
+          </div>
+          <p class="metric-note">Largest per-scan sum of footprint during the run.</p>
+          <div class="bars">
+            <div class="bar-row">
+              <div class="bar-label"><span><i class="key bya-key"></i>Bya Mail</span><b>188 MiB</b></div>
+              <div class="bar-track"><div class="bar bya" style="width:25.0%"></div></div>
+            </div>
+            <div class="bar-row">
+              <div class="bar-label"><span><i class="key tb-key"></i>Thunderbird 162.0</span><b>750 MiB</b></div>
+              <div class="bar-track"><div class="bar tb" style="width:100.0%"></div></div>
+            </div>
+          </div>
+        </article>
+        <article class="metric" data-cat="memory">
+          <div class="metric-head">
+            <h3>Peak memory (RSS)</h3>
+            <span class="ratio">7.6× less RSS</span>
+          </div>
+          <p class="metric-note">Largest sum of resident size across the process tree.</p>
+          <div class="bars">
+            <div class="bar-row">
+              <div class="bar-label"><span><i class="key bya-key"></i>Bya Mail</span><b>111 MiB</b></div>
+              <div class="bar-track"><div class="bar bya" style="width:13.2%"></div></div>
+            </div>
+            <div class="bar-row">
+              <div class="bar-label"><span><i class="key tb-key"></i>Thunderbird 162.0</span><b>835 MiB</b></div>
+              <div class="bar-track"><div class="bar tb" style="width:100.0%"></div></div>
+            </div>
+          </div>
+        </article>
+        <article class="metric" data-cat="memory">
+          <div class="metric-head">
+            <h3>Memory at 90 s (RSS)</h3>
+            <span class="ratio">7.5× less RSS</span>
+          </div>
+          <p class="metric-note">Resident size at the end of the 90 s idle window.</p>
+          <div class="bars">
+            <div class="bar-row">
+              <div class="bar-label"><span><i class="key bya-key"></i>Bya Mail</span><b>110 MiB</b></div>
+              <div class="bar-track"><div class="bar bya" style="width:13.4%"></div></div>
+            </div>
+            <div class="bar-row">
+              <div class="bar-label"><span><i class="key tb-key"></i>Thunderbird 162.0</span><b>825 MiB</b></div>
+              <div class="bar-track"><div class="bar tb" style="width:100.0%"></div></div>
+            </div>
+          </div>
+        </article>
+        </div>
+      </div>
+      <div class="metric-group" data-group="size">
+        <div class="group-head">
+          <h2>Size &amp; footprint</h2>
+          <p>What lands on disk when someone installs the app and uses it. <span class="count">3 metrics</span></p>
+        </div>
+        <div class="metric-grid">
+        <article class="metric" data-cat="size">
+          <div class="metric-head">
+            <h3>App bundle on disk</h3>
+            <span class="ratio">26.7× smaller</span>
+          </div>
+          <p class="metric-note">The .app / application folder after a release build.</p>
+          <div class="bars">
+            <div class="bar-row">
+              <div class="bar-label"><span><i class="key bya-key"></i>Bya Mail</span><b>20.8 MiB</b></div>
+              <div class="bar-track"><div class="bar bya" style="width:3.7%"></div></div>
+            </div>
+            <div class="bar-row">
+              <div class="bar-label"><span><i class="key tb-key"></i>Thunderbird 162.0</span><b>554.8 MiB</b></div>
+              <div class="bar-track"><div class="bar tb" style="width:100.0%"></div></div>
+            </div>
+          </div>
+        </article>
+        <article class="metric" data-cat="size">
+          <div class="metric-head">
+            <h3>Main executable</h3>
+            <span class="ratio">20.8× smaller</span>
+          </div>
+          <p class="metric-note">Stripped main binary; Thunderbird also needs its XUL runtime.</p>
+          <div class="bars">
+            <div class="bar-row">
+              <div class="bar-label"><span><i class="key bya-key"></i>Bya Mail</span><b>18.2 MiB</b></div>
+              <div class="bar-track"><div class="bar bya" style="width:4.8%"></div></div>
+            </div>
+            <div class="bar-row">
+              <div class="bar-label"><span><i class="key tb-key"></i>Thunderbird 162.0</span><b>379.5 MiB</b></div>
+              <div class="bar-track"><div class="bar tb" style="width:100.0%"></div></div>
+            </div>
+          </div>
+        </article>
+        <article class="metric" data-cat="size">
+          <div class="metric-head">
+            <h3>Profile on disk</h3>
+            <span class="ratio">1.3× smaller</span>
+          </div>
+          <p class="metric-note">Profile after the benchmark runs: Maildir vs mbox + .msf + Gloda.</p>
+          <div class="bars">
+            <div class="bar-row">
+              <div class="bar-label"><span><i class="key bya-key"></i>Bya Mail</span><b>52.9 MiB</b></div>
+              <div class="bar-track"><div class="bar bya" style="width:75.9%"></div></div>
+            </div>
+            <div class="bar-row">
+              <div class="bar-label"><span><i class="key tb-key"></i>Thunderbird 162.0</span><b>69.7 MiB</b></div>
+              <div class="bar-track"><div class="bar tb" style="width:100.0%"></div></div>
+            </div>
+          </div>
+        </article>
+        </div>
+      </div>
+      <div class="metric-group" data-group="efficiency">
+        <div class="group-head">
+          <h2>Efficiency</h2>
+          <p>Background cost once the inbox is open. <span class="count">3 metrics</span></p>
+        </div>
+        <div class="metric-grid">
+        <article class="metric" data-cat="efficiency">
+          <div class="metric-head">
+            <h3>Idle CPU, 60–90 s after launch</h3>
+            <span class="ratio">2.7× lower</span>
+          </div>
+          <p class="metric-note">CPU used during the idle window, as % of one core.</p>
+          <div class="bars">
+            <div class="bar-row">
+              <div class="bar-label"><span><i class="key bya-key"></i>Bya Mail</span><b>0.13%</b></div>
+              <div class="bar-track"><div class="bar bya" style="width:36.5%"></div></div>
+            </div>
+            <div class="bar-row">
+              <div class="bar-label"><span><i class="key tb-key"></i>Thunderbird 162.0</span><b>0.36%</b></div>
+              <div class="bar-track"><div class="bar tb" style="width:100.0%"></div></div>
+            </div>
+          </div>
+        </article>
+        <article class="metric" data-cat="efficiency">
+          <div class="metric-head">
+            <h3>Disk written by 90 s</h3>
+            <span class="ratio">zero bytes written</span>
+          </div>
+          <p class="metric-note">Bytes written during startup and the idle window.</p>
+          <div class="bars">
+            <div class="bar-row">
+              <div class="bar-label"><span><i class="key bya-key"></i>Bya Mail</span><b>0.0 MiB</b></div>
+              <div class="bar-track"><div class="bar bya" style="width:0%"></div></div>
+            </div>
+            <div class="bar-row">
+              <div class="bar-label"><span><i class="key tb-key"></i>Thunderbird 162.0</span><b>1.1 MiB</b></div>
+              <div class="bar-track"><div class="bar tb" style="width:100.0%"></div></div>
+            </div>
+          </div>
+        </article>
+        <article class="metric" data-cat="efficiency">
+          <div class="metric-head">
+            <h3>Processes</h3>
+            <span class="ratio">5.0× fewer</span>
+          </div>
+          <p class="metric-note">Most processes alive in the tree at once.</p>
+          <div class="bars">
+            <div class="bar-row">
+              <div class="bar-label"><span><i class="key bya-key"></i>Bya Mail</span><b>1</b></div>
+              <div class="bar-track"><div class="bar bya" style="width:20.0%"></div></div>
+            </div>
+            <div class="bar-row">
+              <div class="bar-label"><span><i class="key tb-key"></i>Thunderbird 162.0</span><b>5</b></div>
+              <div class="bar-track"><div class="bar tb" style="width:100.0%"></div></div>
+            </div>
+          </div>
+        </article>
+        </div>
+      </div>
+      <p class="scale-note">Bars use linear scale per metric; labels are the actual rounded medians from the benchmark run. Ratios are computed from the unrounded samples.</p>
+
+      <div class="table-section" id="table">
+        <div class="group-head">
+          <h2>All numbers</h2>
+          <p>Same data, ready to copy into a spreadsheet.</p>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th scope="col">Metric</th><th scope="col">Bya Mail</th><th scope="col">Thunderbird 162.0</th><th scope="col">Advantage</th></tr>
+            </thead>
+            <tbody>
+            <tr><td>Window with the Inbox</td><td class="win">0.25 s</td><td>0.78 s</td><td class="ratio-cell">3.1× faster</td></tr>
+            <tr><td>Ready (CPU settled)</td><td class="win">0.26 s</td><td>1.75 s</td><td class="ratio-cell">6.9× faster</td></tr>
+            <tr><td>CPU time until ready</td><td class="win">0.67 s</td><td>2.24 s</td><td class="ratio-cell">3.3× less CPU</td></tr>
+            <tr><td>Quit</td><td class="win">0.03 s</td><td>0.09 s</td><td class="ratio-cell">3.1× faster</td></tr>
+            <tr><td>Memory when ready (footprint)</td><td class="win">185 MiB</td><td>750 MiB</td><td class="ratio-cell">4.1× less memory</td></tr>
+            <tr><td>Memory at 90 s (footprint)</td><td class="win">72 MiB</td><td>510 MiB</td><td class="ratio-cell">7.0× less memory</td></tr>
+            <tr><td>Peak memory (footprint)</td><td class="win">188 MiB</td><td>750 MiB</td><td class="ratio-cell">4.0× less memory</td></tr>
+            <tr><td>Peak memory (RSS)</td><td class="win">111 MiB</td><td>835 MiB</td><td class="ratio-cell">7.6× less RSS</td></tr>
+            <tr><td>Memory at 90 s (RSS)</td><td class="win">110 MiB</td><td>825 MiB</td><td class="ratio-cell">7.5× less RSS</td></tr>
+            <tr><td>App bundle on disk</td><td class="win">20.8 MiB</td><td>554.8 MiB</td><td class="ratio-cell">26.7× smaller</td></tr>
+            <tr><td>Main executable</td><td class="win">18.2 MiB</td><td>379.5 MiB</td><td class="ratio-cell">20.8× smaller</td></tr>
+            <tr><td>Profile on disk</td><td class="win">52.9 MiB</td><td>69.7 MiB</td><td class="ratio-cell">1.3× smaller</td></tr>
+            <tr><td>Idle CPU, 60–90 s after launch</td><td class="win">0.13%</td><td>0.36%</td><td class="ratio-cell">2.7× lower</td></tr>
+            <tr><td>Disk written by 90 s</td><td class="win">0.0 MiB</td><td>1.1 MiB</td><td class="ratio-cell">zero bytes written</td></tr>
+            <tr><td>Processes</td><td class="win">1</td><td>5</td><td class="ratio-cell">5.0× fewer</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="table-note">
+          <span>Lower is better for every metric listed.</span>
+          <a href="https://github.com/ifoundhim/Bya_Email_Rust/blob/main/bench/results/2026-12-15-1706.md">Raw samples (Markdown)</a>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="method">
+    <div class="wrap method-grid">
+      <div>
+        <p class="section-label" style="font-size:13px;font-weight:700;color:var(--accent-deep);margin:0 0 14px;">Method</p>
+        <h2>How the comparison was run.</h2>
+        <p>The harness starts each app in its own throw-away profile with the same 43.6 MiB mbox corpus (1,741 plain, 1,022 long quoted-text, 1,534 HTML parts, 1,760 attachments, 941 mixed/nested multipart). It samples the whole process tree every 250 ms with <code>proc_pid_rusage</code>, and sends quit only to the launched pid.</p>
+        <ul>
+          <li><span>Messages in the generated Inbox</span><b>5,000</b></li>
+          <li><span>Bya Mail commit</span><b>285adc1</b></li>
+          <li><span>Thunderbird version</span><b>162.0</b></li>
+          <li><span>Runs / warm-up</span><b>5 + 1</b></li>
+          <li><span>Idle window</span><b>60–90 s</b></li>
+        </ul>
+      </div>
+      <div>
+        <div class="terminal">
+          <div class="term-bar">
+            <span>reproduce</span>
+            <button class="copy" type="button" data-copy="#bench-cmd">Copy</button>
+          </div>
+          <pre id="bench-cmd"><span class="c"># build the release app bundle, then compare</span>
+<span class="cmd">./scripts/build-app.sh</span>
+<span class="cmd">python3 bench/bench.py</span>
+
+<span class="c"># faster smoke test (3 runs, 20 s each)</span>
+<span class="cmd">python3 bench/bench.py --quick</span>
+
+<span class="c"># Bya Mail only, enforce bench/budgets.json</span>
+<span class="cmd">python3 bench/bench.py --apps bya --check</span></pre>
+          <div class="term-foot">
+            <span>Method details: <a href="https://github.com/ifoundhim/Bya_Email_Rust/blob/main/bench/README.md">bench/README.md</a></span>
+            <a href="https://github.com/ifoundhim/Bya_Email_Rust/blob/main/bench/results/2026-12-15-1706.json">JSON data</a>
+          </div>
+        </div>
+        <p style="font-size:12.5px;margin-top:14px;">Numbers vary with hardware, OS build and caches. This run is one reproducible data point, not a guarantee — run the harness on your own machine.</p>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <div class="foot-top">
+      <div class="brand" style="font-size:15px;"><img src="assets/icon-256.png" alt="" style="width:24px;height:24px;"><span style="font-size:18px;">Bya Mail</span></div>
+      <div class="foot-links">
+        <a href="index.html">Overview</a>
+        <a href="https://github.com/ifoundhim/Bya_Email_Rust">GitHub</a>
+        <a href="https://github.com/ifoundhim/Bya_Email_Rust/issues/new/choose">Report a bug</a>
+        <a href="https://github.com/ifoundhim/Bya_Email_Rust/discussions">Discussions</a>
+        <a href="https://github.com/ifoundhim/Bya_Email_Rust/blob/main/NOTICE">Credits &amp; attribution</a>
+      </div>
+    </div>
+    <p>Bya Mail is an independent open-source project, forked from Rustbird and not affiliated with or endorsed by Mozilla. Thunderbird is a trademark of the Mozilla Foundation, used only to describe compatibility and performance comparison. Benchmark data from the repository's benchmark harness.</p>
+  </div>
+</footer>
+
+<script>
+  const buttons = [...document.querySelectorAll('.filter')];
+  const groups = [...document.querySelectorAll('.metric-group')];
+  buttons.forEach(btn => btn.addEventListener('click', () => {
+    const filter = btn.dataset.filter;
+    buttons.forEach(b => b.setAttribute('aria-pressed', String(b === btn)));
+    groups.forEach(g => { g.hidden = filter !== 'all' && g.dataset.group !== filter; });
+  }));
+  const copyBtn = document.querySelector('.copy');
+  if (copyBtn) {
+    copyBtn.addEventListener('click', async () => {
+      const text = document.querySelector(copyBtn.dataset.copy).innerText.replace(/^#.*$/gm, '').replace(/^\s+|\s+$/g, '');
+      try {
+        await navigator.clipboard.writeText(text);
+        copyBtn.textContent = 'Copied';
+        setTimeout(() => { copyBtn.textContent = 'Copy'; }, 1800);
+      } catch (e) { copyBtn.textContent = 'Select manually'; }
+    });
+  }
+</script>
+</body>
+</html>
