@@ -25,6 +25,13 @@
 </p>
 
 <p align="center">
+  <a href="https://ifoundhim.github.io/Bya_Email_Rust/benchmark.html">
+    <img src="docs/assets/benchmark-summary.png" alt="Benchmark: Bya Mail vs Thunderbird 162.0 — 3.1× faster to window, 26.7× smaller app bundle, 7.0× less memory at 90 s, 5× fewer processes. Click for the interactive dashboard." width="860">
+  </a>
+</p>
+<p align="center"><sub>Click the chart for the <a href="https://ifoundhim.github.io/Bya_Email_Rust/benchmark.html">interactive benchmark dashboard</a> — 15 metrics, charts, table and method.</sub></p>
+
+<p align="center">
   <img src="docs/assets/app-preview.svg" alt="Bya Mail in the Soft Daylight theme: accounts sidebar, sortable message list and compact reading pane with quick actions" width="860">
 </p>
 
@@ -155,8 +162,10 @@ Debian/Ubuntu: `pkg-config clang libxkbcommon-x11-dev libwayland-dev
 libx11-xcb-dev libfontconfig-dev libvulkan-dev libssl-dev
 libdbus-1-dev` (the full list is in `.github/workflows/release.yml`).
 
-Regenerate the icon assets from the source artwork with
-`packaging/macos/generate-icons.py`.
+The app icon is original artwork defined in
+[`packaging/brand/bya-mail.svg`](packaging/brand/bya-mail.svg) (rendered
+master: `packaging/brand/bya-mail-1024.png`). Regenerate the platform icon
+assets with `packaging/macos/generate-icons.py`.
 
 Thunderbird-style three-pane mail window (GPUI, no webview).
 

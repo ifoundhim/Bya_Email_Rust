@@ -1,0 +1,115 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 720" width="1200" height="720" role="img" aria-labelledby="title desc">
+  <title id="title">Bya Mail vs Thunderbird benchmark summary</title>
+  <desc id="desc">Bya Mail opens in 0.25 seconds versus 0.78 seconds, is 26.7 times smaller on disk, uses 7 times less memory at 90 seconds, and runs 5 times fewer processes than Thunderbird 162.0.</desc>
+  <defs>
+    <style>
+      .serif { font-family: "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif; }
+      .ui { font-family: "Avenir Next", "Segoe UI", system-ui, sans-serif; }
+      .mono { font-family: "SF Mono", ui-monospace, Menlo, monospace; }
+      .ink { fill: #33302b; }
+      .muted { fill: #746d61; }
+      .accent { fill: #4f7ea8; }
+      .accent-deep { fill: #3c658a; }
+    </style>
+    <linearGradient id="logo-tile" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#5c8fb6"/>
+      <stop offset="1" stop-color="#2f587a"/>
+    </linearGradient>
+    <radialGradient id="logo-sun" cx=".35" cy=".3" r=".8">
+      <stop offset="0" stop-color="#f8d581"/>
+      <stop offset="1" stop-color="#dba03b"/>
+    </radialGradient>
+  </defs>
+
+  <rect width="1200" height="720" fill="#f5f2ec"/>
+  <!-- subtle corner glow -->
+  <circle cx="1130" cy="40" r="230" fill="#4f7ea8" opacity=".05"/>
+  <circle cx="60" cy="690" r="210" fill="#c18a2e" opacity=".05"/>
+
+  <!-- brand -->
+  <g transform="translate(64 44)">
+    <g transform="scale(.0625)">
+      <rect x="0" y="0" width="1024" height="1024" rx="192" fill="url(#logo-tile)"/>
+      <circle cx="512" cy="448" r="144" fill="url(#logo-sun)"/>
+      <rect x="214" y="470" width="596" height="340" rx="58" fill="#fffdf7"/>
+      <path d="M214 470 L512 684 L810 470" fill="none" stroke="#4a7ba3" stroke-width="34" stroke-linecap="round" stroke-linejoin="round"/>
+      <circle cx="512" cy="740" r="28" fill="#dfa746"/>
+    </g>
+    <text x="78" y="40" class="serif ink" font-size="28" font-weight="600" letter-spacing="-.01em">Bya Mail</text>
+  </g>
+  <g transform="translate(1136 62)">
+    <rect x="-240" y="-22" width="240" height="40" rx="20" fill="#eae6de"/>
+    <text x="-120" y="4" text-anchor="middle" class="ui muted" font-size="13" font-weight="700" letter-spacing=".08em">BENCHMARK · 2026-12-15</text>
+  </g>
+
+  <!-- headline -->
+  <text x="64" y="162" class="serif ink" font-size="58" font-weight="600" letter-spacing="-.03em">Same inbox. A fraction of the weight.</text>
+  <text x="64" y="198" class="ui muted" font-size="17">Bya Mail 0.1.0 vs Thunderbird 162.0 · 5,000-message Inbox · Apple M4 Pro, 48 GB · macOS 27.2.1 · median of 5 warm-cache runs</text>
+
+  <!-- cards -->
+  <!-- card 1 -->
+  <g transform="translate(64 236)">
+    <rect width="518" height="158" rx="16" fill="#fbf9f4" stroke="#d8d2c6"/>
+    <text x="24" y="36" class="ui ink" font-size="17" font-weight="700">Time to window</text>
+    <rect x="376" y="16" width="118" height="28" rx="14" fill="#4f7ea8" fill-opacity=".12"/>
+    <text x="435" y="35" text-anchor="middle" class="ui accent-deep" font-size="12.5" font-weight="700">3.1× faster</text>
+    <text x="24" y="70" class="ui muted" font-size="12.5">Bya Mail</text>
+    <text x="494" y="70" text-anchor="end" class="ui ink" font-size="13" font-weight="700">0.25 s</text>
+    <rect x="24" y="78" width="470" height="10" rx="5" fill="#ece7dd"/>
+    <rect x="24" y="78" width="151" height="10" rx="5" fill="#4f7ea8"/>
+    <text x="24" y="112" class="ui muted" font-size="12.5">Thunderbird 162.0</text>
+    <text x="494" y="112" text-anchor="end" class="ui ink" font-size="13" font-weight="700">0.78 s</text>
+    <rect x="24" y="120" width="470" height="10" rx="5" fill="#b9a98f"/>
+  </g>
+
+  <!-- card 2 -->
+  <g transform="translate(618 236)">
+    <rect width="518" height="158" rx="16" fill="#fbf9f4" stroke="#d8d2c6"/>
+    <text x="24" y="36" class="ui ink" font-size="17" font-weight="700">App bundle on disk</text>
+    <rect x="370" y="16" width="124" height="28" rx="14" fill="#4f7ea8" fill-opacity=".12"/>
+    <text x="432" y="35" text-anchor="middle" class="ui accent-deep" font-size="12.5" font-weight="700">26.7× smaller</text>
+    <text x="24" y="70" class="ui muted" font-size="12.5">Bya Mail</text>
+    <text x="494" y="70" text-anchor="end" class="ui ink" font-size="13" font-weight="700">20.8 MiB</text>
+    <rect x="24" y="78" width="470" height="10" rx="5" fill="#ece7dd"/>
+    <rect x="24" y="78" width="18" height="10" rx="5" fill="#4f7ea8"/>
+    <text x="24" y="112" class="ui muted" font-size="12.5">Thunderbird 162.0</text>
+    <text x="494" y="112" text-anchor="end" class="ui ink" font-size="13" font-weight="700">554.8 MiB</text>
+    <rect x="24" y="120" width="470" height="10" rx="5" fill="#b9a98f"/>
+  </g>
+
+  <!-- card 3 -->
+  <g transform="translate(64 412)">
+    <rect width="518" height="158" rx="16" fill="#fbf9f4" stroke="#d8d2c6"/>
+    <text x="24" y="36" class="ui ink" font-size="17" font-weight="700">Memory at 90 s</text>
+    <rect x="370" y="16" width="124" height="28" rx="14" fill="#4f7ea8" fill-opacity=".12"/>
+    <text x="432" y="35" text-anchor="middle" class="ui accent-deep" font-size="12.5" font-weight="700">7.0× less memory</text>
+    <text x="24" y="70" class="ui muted" font-size="12.5">Bya Mail</text>
+    <text x="494" y="70" text-anchor="end" class="ui ink" font-size="13" font-weight="700">72 MiB</text>
+    <rect x="24" y="78" width="470" height="10" rx="5" fill="#ece7dd"/>
+    <rect x="24" y="78" width="66" height="10" rx="5" fill="#4f7ea8"/>
+    <text x="24" y="112" class="ui muted" font-size="12.5">Thunderbird 162.0</text>
+    <text x="494" y="112" text-anchor="end" class="ui ink" font-size="13" font-weight="700">510 MiB</text>
+    <rect x="24" y="120" width="470" height="10" rx="5" fill="#b9a98f"/>
+  </g>
+
+  <!-- card 4 -->
+  <g transform="translate(618 412)">
+    <rect width="518" height="158" rx="16" fill="#fbf9f4" stroke="#d8d2c6"/>
+    <text x="24" y="36" class="ui ink" font-size="17" font-weight="700">Processes</text>
+    <rect x="396" y="16" width="98" height="28" rx="14" fill="#4f7ea8" fill-opacity=".12"/>
+    <text x="445" y="35" text-anchor="middle" class="ui accent-deep" font-size="12.5" font-weight="700">5× fewer</text>
+    <text x="24" y="70" class="ui muted" font-size="12.5">Bya Mail</text>
+    <text x="494" y="70" text-anchor="end" class="ui ink" font-size="13" font-weight="700">1</text>
+    <rect x="24" y="78" width="470" height="10" rx="5" fill="#ece7dd"/>
+    <rect x="24" y="78" width="94" height="10" rx="5" fill="#4f7ea8"/>
+    <text x="24" y="112" class="ui muted" font-size="12.5">Thunderbird 162.0</text>
+    <text x="494" y="112" text-anchor="end" class="ui ink" font-size="13" font-weight="700">5</text>
+    <rect x="24" y="120" width="470" height="10" rx="5" fill="#b9a98f"/>
+  </g>
+
+  <!-- footer -->
+  <line x1="64" y1="622" x2="1136" y2="622" stroke="#d8d2c6"/>
+  <text x="64" y="666" class="mono muted" font-size="12.5">python3 bench/bench.py</text>
+  <text x="1136" y="666" text-anchor="end" class="ui accent-deep" font-size="15" font-weight="600">ifoundhim.github.io/Bya_Email_Rust/benchmark.html →</text>
+  <text x="64" y="694" class="ui muted" font-size="12">Open source · MPL-2.0 · native GPUI app · no webview · plain Maildir · Thunderbird import</text>
+</svg>
