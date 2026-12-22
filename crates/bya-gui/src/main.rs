@@ -1865,6 +1865,9 @@ struct ByaMailApp {
     /// without waiting for — or being repainted by — the data.
     first_frame_rendered: bool,
     next_frame_armed: bool,
+    /// This window shows one message on its own (opened by double-click
+    /// in the list): only the reading pane, no sync timers or IDLE watcher.
+    is_message_window: bool,
     // GPUI state
     focus_handle: FocusHandle,
     /// Field whose kit input holds keyboard focus (refreshed each render).
@@ -1916,15 +1919,43 @@ impl ByaMailApp {
         cx: &mut Context<Self>,
         startup_rx: Option<Receiver<StartupData>>,
     ) -> ByaMailApp {
+        Self::new_window(profile_dir, cx, startup_rx, None)
+    }
+
+    /// Standalone window opened by double-clicking a message: it reuses the
+    /// reading pane to show only that e-mail, without syncing or scanning
+    /// the mailbox in the background.
+    fn new_message_window(
+        profile_dir: PathBuf,
+        folder: String,
+        id: String,
+        cx: &mut Context<Self>,
+    ) -> ByaMailApp {
+        let mut app = Self::new_window(profile_dir, cx, None, Some((folder, id)));
+        app.load_selected(false);
+        app
+    }
+
+    fn new_window(
+        profile_dir: PathBuf,
+        cx: &mut Context<Self>,
+        startup_rx: Option<Receiver<StartupData>>,
+        standalone_message: Option<(String, String)>,
+    ) -> ByaMailApp {
         let store = Store::new(profile_dir.join("Mail"));
         let _ = store.init();
         let profile = Profile::load(&profile_dir);
         let _ = store.ensure_account_folders(&profile.accounts);
-        let initial_folder = profile
-            .accounts
-            .first()
-            .map(|a| scoped_folder(&a.id, FOLDER_INBOX))
-            .unwrap_or_else(|| FOLDER_INBOX.to_string());
+        let standalone = standalone_message.is_some();
+        let initial_folder = match &standalone_message {
+            Some((folder, _)) => folder.clone(),
+            None => profile
+                .accounts
+                .first()
+                .map(|a| scoped_folder(&a.id, FOLDER_INBOX))
+                .unwrap_or_else(|| FOLDER_INBOX.to_string()),
+        };
+        let initial_selected = standalone_message.as_ref().map(|(_, id)| id.clone());
         let address_book = AddressBook::load(&profile_dir);
         let settings = GuiSettings::load(&profile_dir);
         let calendars = {
@@ -1962,7 +1993,7 @@ impl ByaMailApp {
             thread_of: Vec::new(),
             rows: Vec::new(),
             expanded_threads: HashSet::new(),
-            selected_id: None,
+            selected_id: initial_selected,
             message: None,
             search: String::new(),
             account_filter: String::new(),
@@ -1989,7 +2020,7 @@ impl ByaMailApp {
             cal_form,
             cal_new_name: String::new(),
             confirm_delete: false,
-            auto_sync_done: false,
+            auto_sync_done: standalone,
             settings,
             applied_mode: None,
             dock_badge: None,
@@ -2028,6 +2059,7 @@ impl ByaMailApp {
             message_rx: None,
             first_frame_rendered: false,
             next_frame_armed: false,
+            is_message_window: standalone,
             focus_handle: cx.focus_handle(),
             active_field: None,
             inputs: HashMap::new(),
@@ -2052,9 +2084,11 @@ impl ByaMailApp {
             new_tag_color: String::new(),
         };
         app.new_tag_color = tags_view::unused_color(&app.tag_defs).to_string();
-        app.start_tb_import();
-        app.start_startup_load(cx, startup_rx);
-        app.restart_sync_timer(cx);
+        if !standalone {
+            app.start_tb_import();
+            app.start_startup_load(cx, startup_rx);
+            app.restart_sync_timer(cx);
+        }
         app
     }
 
@@ -2487,6 +2521,52 @@ impl ByaMailApp {
         }
     }
 
+    /// Open the selected message in its own window (double-click in the
+    /// list), showing only that e-mail.
+    fn open_message_window(&mut self, id: &str, cx: &mut Context<Self>) {
+        let folder = self.selected_folder.clone();
+        let id = id.to_string();
+        let profile_dir = self.profile_dir.clone();
+        let subject = self
+            .message
+            .as_ref()
+            .filter(|m| m.folder == folder && m.id == id)
+            .map(|m| m.subject.trim().to_string())
+            .unwrap_or_default();
+        let title = if subject.is_empty() {
+            "Bya Mail".to_string()
+        } else {
+            format!("{} — Bya Mail", truncate(&subject, 64))
+        };
+        let bounds = Bounds::centered(None, size(px(900.0), px(700.0)), cx);
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(420.0), px(320.0))),
+                app_id: Some("com.byamail.ByaMail".into()),
+                titlebar: Some(gpui::TitlebarOptions {
+                    title: Some(SharedString::from(title)),
+                    ..TitleBar::title_bar_options()
+                }),
+                ..TitleBar::window_options()
+            },
+            cx,
+            move |window, cx| {
+                cx.new(|cx| {
+                    let mut app = ByaMailApp::new_message_window(
+                        profile_dir.clone(),
+                        folder.clone(),
+                        id.clone(),
+                        cx,
+                    );
+                    app.init_inputs(window, cx);
+                    app
+                })
+            },
+        )
+        .detach_and_log_err(cx);
+    }
+
     fn mark_message_read(&mut self, folder: &str, id: &str) -> bool {
         let unread = self
             .message
@@ -2559,6 +2639,43 @@ impl ByaMailApp {
     /// Right-click menu for a message row (Thunderbird's thread-pane
     /// context menu): every item selects the row first, then runs the
     /// same action as the reading-pane toolbar.
+    /// Right-click menu on an account header: fetch new mail for just
+    /// this account instead of every configured account, or jump to its
+    /// settings.
+    fn account_context_menu(
+        menu: gpui_kit::component::menu::PopupMenu,
+        app: gpui::WeakEntity<ByaMailApp>,
+        account_id: String,
+        busy: bool,
+    ) -> gpui_kit::component::menu::PopupMenu {
+        use gpui_kit::component::menu::PopupMenuItem;
+        let sync = {
+            let app = app.clone();
+            PopupMenuItem::new("Verificar novas mensagens".to_string())
+                .icon(Icon::new(KitIcon::RefreshCw))
+                .disabled(busy)
+                .on_click(move |_ev, _w, cx| {
+                    let id = account_id.clone();
+                    let _ = app.update(cx, move |app, cx| {
+                        app.blur_fields();
+                        app.start_sync_accounts(cx, false, Some(vec![id]));
+                        cx.notify();
+                    });
+                })
+        };
+        let settings = PopupMenuItem::new("Configurações da conta…".to_string())
+            .icon(Icon::new(KitIcon::Settings))
+            .on_click(move |_ev, _w, cx| {
+                let _ = app.update(cx, |app, cx| {
+                    app.blur_fields();
+                    app.close_top_overlay();
+                    app.show_accounts = true;
+                    cx.notify();
+                });
+            });
+        menu.item(sync).separator().item(settings)
+    }
+
     /// Right-click menu on a folder row. Each command first selects the
     /// folder, so the list shows what the command acted on.
     fn folder_context_menu(
@@ -4993,6 +5110,33 @@ impl ByaMailApp {
         .into_any_element()
     }
 
+    /// Compact toggle used by the domain/account filter bar at the top of
+    /// the folder pane.
+    fn domain_filter_button(
+        &self,
+        id: impl Into<gpui::ElementId>,
+        label: &str,
+        active: bool,
+        cx: &mut Context<Self>,
+        f: impl Fn(&mut ByaMailApp, &mut Context<ByaMailApp>) + 'static,
+    ) -> gpui::AnyElement {
+        let mut b = Button::new(id)
+            .xsmall()
+            .h(px(23.0))
+            .px(px(7.0))
+            .rounded(px(4.0))
+            .label(label.to_string())
+            .toggled(active);
+        if active {
+            b = b.primary();
+        }
+        b.on_click(cx.listener(move |app, _ev, _window, cx| {
+            f(app, cx);
+            cx.notify();
+        }))
+        .into_any_element()
+    }
+
     /// Text field bound to `field`: a GPUI Kit `Input` (or `Textarea` for
     /// the compose body) whose edits are mirrored into the app's String.
     fn text_input(
@@ -5439,34 +5583,10 @@ impl ByaMailApp {
             .into_any_element()
     }
 
-    /// Rounded, icon-led search field bound to `field`.
-    fn search_input(
-        &self,
-        field: FieldId,
-        id: &'static str,
-        cx: &mut Context<Self>,
-    ) -> gpui::AnyElement {
-        let p = palette(cx);
-        match self.inputs.get(&field) {
-            Some(state) => div()
-                .id(id)
-                .child(
-                    Input::new(state)
-                        .prefix(
-                            Icon::new(KitIcon::Search)
-                                .size(px(15.0))
-                                .text_color(p.muted),
-                        )
-                        .cleanable(true),
-                )
-                .into_any_element(),
-            None => div().id(id).into_any_element(),
-        }
-    }
-
-    /// Toolbar band split on the list/reading-pane boundary: the folder
-    /// search sits over the list it filters, and the selected message's
-    /// commands sit over the message they act on (Apple Mail layout).
+    /// Quick action bar for the selected message (Thunderbird-style
+    /// triggers): reply, reply-all, forward, archive, spam, delete, star,
+    /// read state and tags, plus the sync button. Search lives in the
+    /// title bar so this strip stays focused on the message.
     fn toolbar(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let p = palette(cx);
         let busy = self.pending.is_some();
@@ -5476,9 +5596,9 @@ impl ByaMailApp {
             .icon(Icon::new(KitIcon::RefreshCw))
             .loading(busy)
             .tooltip(if busy {
-                "Syncing…"
+                "Sincronizando…"
             } else {
-                "Get Messages (⇧⌘N)"
+                "Verificar novas mensagens (⇧⌘N)"
             })
             .disabled(busy || !has_account)
             .on_click(cx.listener(|app, _ev, _w, cx| {
@@ -5488,25 +5608,12 @@ impl ByaMailApp {
         div()
             .flex()
             .flex_row()
-            .h(px(56.0))
+            .items_center()
+            .h(px(40.0))
             .flex_none()
             .bg(p.surface)
             .border_b_1()
             .border_color(p.border)
-            .child(
-                div()
-                    .w(px(320.0))
-                    .flex_none()
-                    .h_full()
-                    .flex()
-                    .items_center()
-                    .px_3()
-                    .child(div().w_full().child(self.search_input(
-                        FieldId::Search,
-                        "search-input",
-                        cx,
-                    ))),
-            )
             .child(
                 div()
                     .flex_1()
@@ -5535,9 +5642,9 @@ impl ByaMailApp {
         let flagged = msg.is_some_and(|m| m.flags.contains(Flags::FLAGGED));
         let in_junk = msg.is_some_and(|m| special_folder(&m.folder) == Some(SpecialFolder::Junk));
         let (junk_tip, junk_op) = if in_junk {
-            ("Not Junk (⇧⌘J)", "notjunk")
+            ("Não é spam (⇧⌘J)", "notjunk")
         } else {
-            ("Junk (⇧⌘J)", "junk")
+            ("Spam (⇧⌘J)", "junk")
         };
         let sep = || {
             div()
@@ -5551,7 +5658,7 @@ impl ByaMailApp {
             self.icon_button(
                 "rp-reply",
                 KitIcon::Reply,
-                "Reply (⌘R)",
+                "Responder (⌘R)",
                 has,
                 cx,
                 |app, _| app.compose_reply(false),
@@ -5559,7 +5666,7 @@ impl ByaMailApp {
             self.icon_button(
                 "rp-reply-all",
                 KitIcon::ReplyAll,
-                "Reply All (⇧⌘R)",
+                "Responder a todos (⇧⌘R)",
                 has,
                 cx,
                 |app, _| app.compose_reply(true),
@@ -5567,7 +5674,7 @@ impl ByaMailApp {
             self.icon_button(
                 "rp-forward",
                 KitIcon::Forward,
-                "Forward (⇧⌘F)",
+                "Encaminhar (⇧⌘F)",
                 has,
                 cx,
                 |app, _| app.compose_forward(),
@@ -5576,7 +5683,7 @@ impl ByaMailApp {
             self.icon_button(
                 "rp-archive",
                 KitIcon::Archive,
-                "Archive (⌃⌘A)",
+                "Arquivar (⌃⌘A)",
                 has,
                 cx,
                 |app, _| app.act_selected("archive"),
@@ -5592,7 +5699,7 @@ impl ByaMailApp {
             self.icon_button(
                 "rp-delete",
                 KitIcon::Trash,
-                "Delete (⌫)",
+                "Excluir (⌫)",
                 has,
                 cx,
                 |app, _| app.act_selected("delete"),
@@ -5602,9 +5709,9 @@ impl ByaMailApp {
                 "rp-flag",
                 KitIcon::Star,
                 if flagged {
-                    "Unflag (⇧⌘L)"
+                    "Remover estrela (⇧⌘L)"
                 } else {
-                    "Flag (⇧⌘L)"
+                    "Adicionar estrela (⇧⌘L)"
                 },
                 has,
                 cx,
@@ -5618,9 +5725,9 @@ impl ByaMailApp {
                     KitIcon::Mail
                 },
                 if unread {
-                    "Mark as Read (⇧⌘U)"
+                    "Marcar como lida (⇧⌘U)"
                 } else {
-                    "Mark as Unread (⇧⌘U)"
+                    "Marcar como não lida (⇧⌘U)"
                 },
                 has,
                 cx,
@@ -5746,9 +5853,15 @@ impl ByaMailApp {
 
         // Account groups: every configured account in profile order, plus
         // Thunderbird's Local Folders when it owns scoped or non-empty
-        // legacy folders (or when no account exists at all).
+        // legacy folders (or when no account exists at all). When a domain
+        // filter is selected, only accounts from that domain are listed.
         let mut groups: Vec<(String, String, String, bool)> = Vec::new();
         for a in &self.profile.accounts {
+            if let Some(df) = self.domain_filter {
+                if !df.matches_email(&a.email) {
+                    continue;
+                }
+            }
             let proto = if a.imap.is_some() {
                 "IMAP"
             } else if a.pop3.is_some() {
@@ -5772,7 +5885,7 @@ impl ByaMailApp {
         let local_has_legacy = self.folders.iter().any(|f| {
             account_scope_of(&f.name).is_none() && (f.total > 0 || !has_account)
         });
-        if local_has_scoped || local_has_legacy {
+        if self.domain_filter.is_none() && (local_has_scoped || local_has_legacy) {
             groups.push((
                 LOCAL_FOLDERS_ACCOUNT_ID.to_string(),
                 local_scope.clone(),
@@ -5882,7 +5995,25 @@ impl ByaMailApp {
                         })),
                 );
             }
-            rows.push(header.into_any_element());
+            if is_local {
+                rows.push(header.into_any_element());
+            } else {
+                let app = cx.weak_entity();
+                let menu_acct = acct_id.clone();
+                let busy = self.pending.is_some();
+                rows.push(
+                    header
+                        .context_menu(move |menu, _window, _cx| {
+                            Self::account_context_menu(
+                                menu,
+                                app.clone(),
+                                menu_acct.clone(),
+                                busy,
+                            )
+                        })
+                        .into_any_element(),
+                );
+            }
 
             if collapsed {
                 continue;
@@ -6047,6 +6178,19 @@ impl ByaMailApp {
                 );
             }
         }
+        if let Some(df) = self.domain_filter {
+            if has_account && rows.is_empty() {
+                rows.push(
+                    div()
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .text_size(px(12.0))
+                        .text_color(p.muted)
+                        .child(format!("Nenhuma conta no filtro {}", df.label()))
+                        .into_any_element(),
+                );
+            }
+        }
         if self.folders.is_empty() && !has_account {
             rows.push(
                 div()
@@ -6123,6 +6267,53 @@ impl ByaMailApp {
             .border_r_1()
             .border_color(p.border)
             .child(compose_row)
+            .child({
+                let mut filters: Vec<gpui::AnyElement> = Vec::new();
+                filters.push(self.domain_filter_button(
+                    "df-all",
+                    "Todas",
+                    self.domain_filter.is_none(),
+                    cx,
+                    |app, _cx| {
+                        app.domain_filter = None;
+                    },
+                ));
+                for df in DomainFilter::ALL {
+                    let active = self.domain_filter == Some(df);
+                    filters.push(self.domain_filter_button(
+                        df.id(),
+                        df.label(),
+                        active,
+                        cx,
+                        move |app, _cx| {
+                            app.domain_filter = if app.domain_filter == Some(df) {
+                                None
+                            } else {
+                                Some(df)
+                            };
+                        },
+                    ));
+                }
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(3.0))
+                    .flex_none()
+                    .px(px(10.0))
+                    .pb(px(5.0))
+                    .child(
+                        div()
+                            .w_full()
+                            .pb(px(1.0))
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.muted)
+                            .child("Filtrar contas"),
+                    )
+                    .children(filters)
+            })
             .child(
                 div()
                     .id("folder-scroll")
@@ -6445,9 +6636,12 @@ impl ByaMailApp {
             .h(px(26.0))
             .pr(px(8.0))
             .cursor_pointer()
-            .on_click(cx.listener(move |app, _ev, _window, cx| {
+            .on_click(cx.listener(move |app, ev: &gpui::ClickEvent, _window, cx| {
                 app.blur_fields();
-                app.select_message(&id_clone.clone());
+                app.select_message(&id_clone);
+                if ev.click_count() >= 2 {
+                    app.open_message_window(&id_clone, cx);
+                }
                 cx.notify();
             }))
             .child(status)
@@ -7411,7 +7605,11 @@ impl ByaMailApp {
         // message list and body padding (28*2). Subject and body are
         // laid out by rich text views themselves.
         let vw = window.viewport_size().width.as_f32();
-        let pane_inner_px = (vw - RAIL_W - self.sidebar_width(vw) - 40.0).max(160.0);
+        let pane_inner_px = if self.is_message_window {
+            (vw - 48.0).max(160.0)
+        } else {
+            (vw - RAIL_W - self.sidebar_width(vw) - 40.0).max(160.0)
+        };
         // Build the display body once per message and the wrapped subject
         // once per width (bucketed to 10px so resizes do not rewrap every
         // frame); HTML source is capped at 64 KiB.
@@ -7681,7 +7879,11 @@ impl ByaMailApp {
             body_col = body_col.child(wrap);
         }
 
-        let reader_w = (vw - RAIL_W - self.sidebar_width(vw) - 6.0).max(240.0);
+        let reader_w = if self.is_message_window {
+            (vw - 6.0).max(240.0)
+        } else {
+            (vw - RAIL_W - self.sidebar_width(vw) - 6.0).max(240.0)
+        };
         let compact_actions = reader_w < 620.0;
         let quick_actions = self.reader_quick_actions(compact_actions, cx);
         let header_label = |text: &str| {
@@ -9283,6 +9485,9 @@ impl ByaMailApp {
 
 impl Render for ByaMailApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.is_message_window {
+            return self.render_message_window(window, cx).into_any_element();
+        }
         let mailto = self.pending_mailto.lock().ok().and_then(|mut m| m.take());
         if let Some(mailto) = mailto {
             self.compose_mailto(&mailto);
@@ -9387,6 +9592,7 @@ impl Render for ByaMailApp {
                 .flex_1()
                 .min_w_0()
                 .min_h_0()
+                .child(self.toolbar(cx))
                 .child(
                     div()
                         .flex()
@@ -9547,7 +9753,98 @@ impl Render for ByaMailApp {
         } else if self.show_about {
             root = root.child(self.about_overlay(cx));
         }
-        root
+        root.into_any_element()
+    }
+}
+
+impl ByaMailApp {
+    /// Render the single-message window: custom title bar with the subject,
+    /// the regular reading pane, and the modal overlays (so reply, forward
+    /// or compose opened from here still show).
+    fn render_message_window(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        if !self.next_frame_armed {
+            self.next_frame_armed = true;
+            let entity = cx.weak_entity();
+            window.on_next_frame(move |_window, cx| {
+                let _ = entity.update(cx, |app, cx| {
+                    app.first_frame_rendered = true;
+                    if app.poll_pending(cx) {
+                        cx.notify();
+                    }
+                });
+            });
+        }
+        self.sync_inputs(window, cx);
+        match &self.compose {
+            Some(c) if self.compose_baseline.is_none() => {
+                self.compose_baseline = Some(compose_fingerprint(c));
+            }
+            None => self.compose_baseline = None,
+            _ => {}
+        }
+        if self.push_requested && self.first_frame_rendered {
+            self.push_requested = false;
+            self.schedule_push(cx);
+        }
+        let p = palette(cx);
+        let subject = self
+            .message
+            .as_ref()
+            .map(|m| m.subject.trim().to_string())
+            .unwrap_or_default();
+        let title = if subject.is_empty() {
+            "Bya Mail".to_string()
+        } else {
+            truncate(&subject, 64)
+        };
+        let pane = self.reading_pane(window, cx);
+        let mut root = self.register_commands(
+            div()
+                .id("message-window-root")
+                .track_focus(&self.focus_handle)
+                .on_key_down(cx.listener(|app, ev: &KeyDownEvent, window, cx| {
+                    let focused_input = app.focused_field(window, cx).is_some();
+                    app.handle_root_key(ev, focused_input, window, cx);
+                }))
+                .size_full()
+                .flex()
+                .flex_col()
+                .bg(p.surface)
+                .text_color(p.fg)
+                .child(
+                    TitleBar::new().h(px(44.0)).child(
+                        div()
+                            .w_full()
+                            .h_full()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.fg)
+                                    .child(title),
+                            ),
+                    ),
+                )
+                .child(pane),
+            cx,
+        );
+        if self.compose.is_some() {
+            root = root.child(self.compose_overlay(cx));
+        } else if self.confirm_delete {
+            root = root.child(self.confirm_delete_overlay(cx));
+        }
+        root.into_any_element()
     }
 }
 

@@ -196,7 +196,7 @@ impl ByaMailApp {
         Button::new("rp-tag")
             .ghost()
             .icon(Icon::new(KitIcon::Tag))
-            .tooltip("Tag (1–9, 0 removes all)")
+            .tooltip("Etiqueta (1–9, 0 remove todas)")
             .disabled(msg.is_none())
             .dropdown_menu(move |menu, _w, _cx| {
                 Self::fill_tag_menu(menu, app.clone(), items.clone(), None)
