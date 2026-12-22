@@ -286,6 +286,9 @@ MAIL
   mail tag ID TAG... [--folder F]  (add tags by name or keyword; synced to
                                     IMAP as keywords)
   mail untag ID (TAG...|--all) [--folder F]
+  mail dedupe [--folder F] [--dry-run] [--backup DIR]
+      move duplicate copies (same Message-ID in one folder) to a backup
+      directory; keeps one copy, merges flags/tags, updates sync maps
 
 TAGS (Thunderbird-compatible; defaults: Important, Work, Personal, To Do, Later)
   tag list
@@ -1233,8 +1236,40 @@ fn mail_cmd(ctx: &Ctx, args: &Args) -> CliResult<()> {
             }
             Ok(())
         }
+        "dedupe" => {
+            let folder = if args.opt("folder").is_some() {
+                Some(ctx.folder_arg(args))
+            } else {
+                None
+            };
+            let opts = bya_app::dedupe::DedupeOptions {
+                folder,
+                dry_run: args.has("dry-run"),
+                backup_dir: args.opt("backup").map(PathBuf::from),
+            };
+            let report = bya_app::dedupe::dedupe_mail(&ctx.store, &ctx.profile_dir, &opts)?;
+            if ctx.json {
+                ctx.out_json(&serde_json::to_value(&report).unwrap());
+            } else if report.removed == 0 {
+                ctx.out("no duplicate messages found");
+            } else if report.dry_run {
+                ctx.out(&format!(
+                    "would move {} duplicate(s) from {} folder(s) to backup ({} bytes)",
+                    report.removed, report.folders_changed, report.bytes_removed
+                ));
+            } else {
+                ctx.out(&format!(
+                    "moved {} duplicate(s) from {} folder(s) to backup ({} bytes moved)",
+                    report.removed, report.folders_changed, report.bytes_removed
+                ));
+                if let Some(dir) = &report.backup_dir {
+                    ctx.out(&format!("backup: {}", dir));
+                }
+            }
+            Ok(())
+        }
         other => Err(usage_err(&format!(
-            "unknown mail subcommand '{}' (list|read|search|flags|tag|untag|delete|move|junk|not-junk)",
+            "unknown mail subcommand '{}' (list|read|search|flags|tag|untag|delete|move|junk|not-junk|dedupe)",
             other
         ))),
     }

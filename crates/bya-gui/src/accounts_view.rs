@@ -14,6 +14,7 @@
 use super::*;
 use gpui_kit::component::form::{field, h_form};
 use gpui_kit::component::spinner::Spinner;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::tab::{Tab, TabBar};
 
 /// Which Accounts page the Settings sheet shows.
@@ -136,6 +137,11 @@ impl AccountForm {
                 f.oauth_secret_env = o.client_secret_env;
             }
         }
+        let oauth_servers: Vec<_> = servers(a).filter(|c| c.oauth.is_some()).collect();
+        f.oauth_connected = !oauth_servers.is_empty()
+            && oauth_servers
+                .iter()
+                .all(|c| bya_proto::oauth::has_stored_sign_in(c, profile_dir));
         f.exclude_folders = a.sync_exclude_folders.join(", ");
         f.signature = a
             .signature
@@ -187,6 +193,59 @@ impl ByaMailApp {
         self.set_accounts_page(AccountsPage::Form);
     }
 
+    /// Check every account's incoming and outgoing servers in the
+    /// background (no mail is sent). Results land in `account_health` via
+    /// `poll_pending`.
+    pub(crate) fn check_all_account_health(&mut self, cx: &mut Context<Self>) {
+        let ids: Vec<String> = self
+            .profile
+            .accounts
+            .iter()
+            .map(|a| a.id.clone())
+            .collect();
+        self.check_accounts_health(ids, cx);
+    }
+
+    fn check_accounts_health(&mut self, ids: Vec<String>, cx: &mut Context<Self>) {
+        let accounts: Vec<Account> = self
+            .profile
+            .accounts
+            .iter()
+            .filter(|a| ids.contains(&a.id))
+            .cloned()
+            .collect();
+        for a in &accounts {
+            self.account_health
+                .insert(a.id.clone(), AccountHealthState::Checking);
+        }
+        if accounts.is_empty() {
+            return;
+        }
+        let tx = self.health_tx.clone();
+        let profile_dir = self.profile_dir.clone();
+        thread::spawn(move || {
+            let workers = accounts.len().min(6);
+            let queue = std::sync::Mutex::new(accounts.into_iter());
+            std::thread::scope(|scope| {
+                for _ in 0..workers {
+                    let tx = tx.clone();
+                    let profile_dir = profile_dir.clone();
+                    let queue = &queue;
+                    scope.spawn(move || loop {
+                        let next = queue.lock().unwrap().next();
+                        let Some(account) = next else { break };
+                        let health =
+                            bya_app::health::check_account_health(&account, &profile_dir);
+                        if tx.send((account.id.clone(), health)).is_err() {
+                            break;
+                        }
+                    });
+                }
+            });
+        });
+        self.start_poll(cx);
+    }
+
     fn manual_account(&mut self) {
         self.account_form = AccountForm::blank();
         self.set_accounts_page(AccountsPage::Form);
@@ -215,6 +274,9 @@ impl ByaMailApp {
         }
         match result {
             Ok(()) => {
+                if self.accounts_page == AccountsPage::Form {
+                    self.account_form.oauth_connected = true;
+                }
                 if self.show_accounts && self.accounts_page == AccountsPage::Choose {
                     self.set_accounts_page(AccountsPage::List);
                 }
@@ -423,8 +485,28 @@ impl ByaMailApp {
             Ok(()) => self.set_status(format!("Removed {}", email)),
             Err(e) => self.set_status(format!("Couldn’t remove {}: {}", email, e)),
         }
+        self.account_health.remove(id);
         self.confirm_remove_account = None;
         self.set_accounts_page(AccountsPage::List);
+    }
+
+    fn reorder_account(&mut self, from_id: &str, to_id: &str) {
+        if reorder_accounts(&mut self.profile.accounts, from_id, to_id) {
+            self.persist_account_order();
+        }
+    }
+
+    fn shift_account(&mut self, id: &str, delta: isize) {
+        if shift_account(&mut self.profile.accounts, id, delta) {
+            self.persist_account_order();
+        }
+    }
+
+    fn persist_account_order(&mut self) {
+        match self.profile.save(&self.profile_dir) {
+            Ok(()) => self.set_status("Account order updated"),
+            Err(e) => self.set_status(format!("Couldn’t save account order: {}", e)),
+        }
     }
 
     // ---------------------------------------------------------------- render
@@ -485,7 +567,7 @@ impl ByaMailApp {
             .flex_col()
             .gap_4()
             .p_5()
-            .child(self.settings_tabs(1, cx));
+            .child(self.settings_tabs(4, cx));
 
         if self.profile.accounts.is_empty() {
             return body
@@ -522,6 +604,20 @@ impl ByaMailApp {
                 .into_any_element();
         }
 
+        let any_checking = self
+            .account_health
+            .values()
+            .any(|s| matches!(s, AccountHealthState::Checking));
+        let count = self.profile.accounts.len();
+        let can_reorder = count > 1;
+        if can_reorder {
+            body = body.child(
+                div()
+                    .text_xs()
+                    .text_color(p.muted)
+                    .child("Drag the ☰ handle (or use the arrows) to reorder accounts. This order controls the sidebar; the first account is the default."),
+            );
+        }
         let mut list = div()
             .flex()
             .flex_col()
@@ -532,28 +628,108 @@ impl ByaMailApp {
         for (i, a) in self.profile.accounts.iter().enumerate() {
             let id = a.id.clone();
             let id2 = a.id.clone();
+            let drop_id = a.id.clone();
+            let up_id = a.id.clone();
+            let down_id = a.id.clone();
             let display = if a.name.is_empty() || a.name == a.email {
                 a.email.clone()
             } else {
                 a.name.clone()
             };
             let show_email = display != a.email;
-            list = list.child(
-                div()
-                    .id(SharedString::from(format!("acct-row-{}", a.id)))
+            let drag_payload = DraggedAccount {
+                id: a.id.clone(),
+                label: display.clone(),
+                bg: p.surface,
+                fg: p.fg,
+                border: p.accent,
+            };
+            let drop_accent = p.accent;
+            let mut row = div()
+                .id(SharedString::from(format!("acct-row-{}", a.id)))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_3()
+                .px_3()
+                .py_2()
+                .when(i > 0, |d| d.border_t_1().border_color(p.border))
+                .hover(|s| s.bg(p.hover))
+                .on_click(cx.listener(move |app, _ev, _w, cx| {
+                    app.edit_account(&id);
+                    cx.notify();
+                }));
+            if can_reorder {
+                let handle = div()
+                    .id(SharedString::from(format!("acct-drag-{}", a.id)))
+                    .flex_none()
                     .flex()
-                    .flex_row()
                     .items_center()
-                    .gap_3()
-                    .px_3()
-                    .py_2()
-                    .when(i > 0, |d| d.border_t_1().border_color(p.border))
-                    .hover(|s| s.bg(p.hover))
-                    .on_click(cx.listener(move |app, _ev, _w, cx| {
-                        app.edit_account(&id);
+                    .justify_center()
+                    .w(px(22.0))
+                    .h(px(28.0))
+                    .rounded_sm()
+                    .cursor(gpui::CursorStyle::OpenHand)
+                    .hover(|s| s.bg(p.fg.opacity(0.08)))
+                    .on_click(|_ev, _w, cx| cx.stop_propagation())
+                    .tooltip(|w, cx| Tooltip::new("Drag to reorder").build(w, cx))
+                    .on_drag(drag_payload, |drag, _pos, _w, cx| cx.new(|_| drag.clone()))
+                    .child(Icon::new(KitIcon::Menu).size(px(14.0)).text_color(p.muted));
+                let arrows = div()
+                    .flex_none()
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.0))
+                    .child(
+                        Button::new(SharedString::from(format!("acct-up-{}", a.id)))
+                            .ghost()
+                            .xsmall()
+                            .disabled(i == 0)
+                            .icon(Icon::new(KitIcon::ChevronUp).size(px(11.0)))
+                            .tooltip("Move up")
+                            .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                cx.stop_propagation();
+                                app.shift_account(&up_id, -1);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("acct-down-{}", a.id)))
+                            .ghost()
+                            .xsmall()
+                            .disabled(i + 1 >= count)
+                            .icon(Icon::new(KitIcon::ChevronDown).size(px(11.0)))
+                            .tooltip("Move down")
+                            .on_click(cx.listener(move |app, _ev, _w, cx| {
+                                cx.stop_propagation();
+                                app.shift_account(&down_id, 1);
+                                cx.notify();
+                            })),
+                    );
+                row = row
+                    .drag_over::<DraggedAccount>(move |style, _drag, _w, _cx| {
+                        style
+                            .border_t_2()
+                            .border_color(drop_accent)
+                            .bg(drop_accent.opacity(0.08))
+                    })
+                    .on_drop(cx.listener(move |app, dragged: &DraggedAccount, _w, cx| {
+                        app.reorder_account(&dragged.id, &drop_id);
                         cx.notify();
                     }))
-                    .child(self.avatar(&display, 32.0))
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .child(handle)
+                            .child(arrows),
+                    );
+            }
+            list = list.child(
+                row.child(self.avatar(&display, 32.0))
                     .child(
                         div()
                             .flex_1()
@@ -594,6 +770,7 @@ impl ByaMailApp {
                                 )
                             }),
                     )
+                    .child(self.account_health_badge(&a.id, cx))
                     .child(
                         div()
                             .flex_none()
@@ -618,16 +795,113 @@ impl ByaMailApp {
         }
         body = body
             .child(list)
-            .child(div().flex().child(Self::action_button(
-                "acct-add",
-                KitIcon::Plus,
-                "Add account…",
-                BtnStyle::Normal,
-                true,
-                cx,
-                |app, _cx| app.set_accounts_page(AccountsPage::Choose),
-            )));
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap_2()
+                    .child(Self::action_button(
+                        "acct-add",
+                        KitIcon::Plus,
+                        "Add account…",
+                        BtnStyle::Normal,
+                        true,
+                        cx,
+                        |app, _cx| app.set_accounts_page(AccountsPage::Choose),
+                    ))
+                    .child(Self::action_button(
+                        "acct-check",
+                        KitIcon::RefreshCw,
+                        if any_checking { "Checking…" } else { "Check connections" },
+                        BtnStyle::Normal,
+                        !any_checking,
+                        cx,
+                        |app, cx| app.check_all_account_health(cx),
+                    )),
+            );
         body.into_any_element()
+    }
+
+    /// Status badge for one account row in Settings › Accounts: green
+    /// "Connected" only when both incoming and outgoing sign-in work;
+    /// otherwise amber "Not connected" naming which direction failed.
+    fn account_health_badge(&self, account_id: &str, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let p = palette(cx);
+        let state = self.account_health.get(account_id);
+        let checking = matches!(state, Some(AccountHealthState::Checking));
+        let mut tip: Option<SharedString> = None;
+        let (color, label, detail) = match state {
+            None => (p.muted, "Not checked".to_string(), None),
+            Some(AccountHealthState::Checking) => (p.muted, "Checking…".to_string(), None),
+            Some(AccountHealthState::Done(h)) if h.is_connected() => (
+                p.success,
+                "Connected".to_string(),
+                None,
+            ),
+            Some(AccountHealthState::Done(h)) => {
+                let incoming_ok = h.incoming.is_ok();
+                let outgoing_ok = h.outgoing.is_ok();
+                let detail = match (incoming_ok, outgoing_ok) {
+                    (false, false) => "Incoming & outgoing failed",
+                    (false, true) => "Incoming failed",
+                    (true, false) => "Outgoing failed",
+                    (true, true) => "",
+                };
+                let mut lines = Vec::new();
+                if let Some(e) = h.incoming.error() {
+                    lines.push(format!("Incoming: {e}"));
+                }
+                if let Some(e) = h.outgoing.error() {
+                    lines.push(format!("Outgoing: {e}"));
+                }
+                if !lines.is_empty() {
+                    tip = Some(lines.join("\n").into());
+                }
+                (p.warning, "Not connected".to_string(), Some(detail.to_string()))
+            }
+        };
+        let icon = if checking {
+            Spinner::new().small().into_any_element()
+        } else {
+            div()
+                .flex_none()
+                .size(px(8.0))
+                .rounded_full()
+                .bg(color)
+                .into_any_element()
+        };
+        let mut badge = div()
+            .id(SharedString::from(format!("acct-health-{}", account_id)))
+            .flex_none()
+            .flex()
+            .flex_col()
+            .items_end()
+            .gap(px(1.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(icon)
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(color)
+                            .child(label),
+                    ),
+            );
+        if let Some(detail) = detail {
+            badge = badge.child(div().text_xs().text_color(p.muted).child(detail));
+        }
+        if let Some(tip) = tip {
+            badge
+                .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                .into_any_element()
+        } else {
+            badge.into_any_element()
+        }
     }
 
     fn accounts_choose(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
@@ -902,26 +1176,84 @@ impl ByaMailApp {
             |app, ix| app.account_form.use_oauth = ix == 1,
         )));
         if f.use_oauth {
-            let desc = format!(
-                "Sign in with {} in your browser. Your password never reaches Bya Mail.",
-                provider
-            );
-            signin = if editing {
-                signin.child(
-                    field()
-                        .description(desc)
-                        .child(div().flex().child(self.button(
+            if editing {
+                let signing_in = self.pending.is_some()
+                    && self.account_signin_active
+                    && self.account_signin_provider == form_oauth_provider(f);
+                let (status_label, status_color) = if signing_in {
+                    ("Signing in…", p.warning)
+                } else if f.oauth_connected {
+                    ("Connected", p.success)
+                } else {
+                    ("Not connected", p.warning)
+                };
+                let status_icon = if signing_in {
+                    Spinner::new().small().into_any_element()
+                } else {
+                    div()
+                        .flex_none()
+                        .size(px(8.0))
+                        .rounded_full()
+                        .bg(status_color)
+                        .into_any_element()
+                };
+                let status = div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(status_icon)
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(status_color)
+                            .child(status_label),
+                    );
+                let (desc, button_label, button_style) = if signing_in {
+                    (
+                        "Waiting for browser sign-in — finish it in your browser.".to_string(),
+                        "Signing in…",
+                        BtnStyle::Normal,
+                    )
+                } else if f.oauth_connected {
+                    (
+                        format!(
+                            "Signed in with {}. Your password never reaches Bya Mail.",
+                            provider
+                        ),
+                        "Sign in again…",
+                        BtnStyle::Normal,
+                    )
+                } else {
+                    (
+                        format!(
+                            "Not connected yet. Sign in with {} in your browser — your password never reaches Bya Mail.",
+                            provider
+                        ),
+                        "Sign in…",
+                        BtnStyle::Primary,
+                    )
+                };
+                signin = signin
+                    .child(field().label("Status").child(status))
+                    .child(
+                        field().description(desc).child(div().flex().child(self.button(
                             "acct-oauth",
-                            "Sign in again…",
-                            BtnStyle::Normal,
+                            button_label,
+                            button_style,
                             self.pending.is_none(),
                             cx,
                             |app, cx| app.start_oauth_signin(cx),
                         ))),
-                )
+                    );
             } else {
-                signin.child(field().description(desc).child(div()))
-            };
+                let desc = format!(
+                    "Sign in with {} in your browser when you save. Your password never reaches Bya Mail.",
+                    provider
+                );
+                signin = signin.child(field().description(desc).child(div()));
+            }
         } else {
             let desc = if !f.password_env.trim().is_empty() && f.saved_keychain.is_none() {
                 format!(
@@ -1207,6 +1539,67 @@ fn security_picker(
     )
 }
 
+#[derive(Clone)]
+struct DraggedAccount {
+    id: String,
+    label: String,
+    bg: gpui::Hsla,
+    fg: gpui::Hsla,
+    border: gpui::Hsla,
+}
+
+impl Render for DraggedAccount {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .py(px(6.0))
+            .rounded_md()
+            .border_1()
+            .border_color(self.border)
+            .bg(self.bg.opacity(0.95))
+            .text_sm()
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(self.fg)
+            .shadow_md()
+            .child(Icon::new(KitIcon::Menu).size(px(14.0)).text_color(self.border))
+            .child(self.label.clone())
+    }
+}
+
+/// Move account `from_id` to the current index of `to_id`. Returns `true`
+/// if the slice order actually changed.
+pub(crate) fn reorder_accounts(accounts: &mut Vec<Account>, from_id: &str, to_id: &str) -> bool {
+    if from_id == to_id {
+        return false;
+    }
+    let Some(from) = accounts.iter().position(|a| a.id == from_id) else {
+        return false;
+    };
+    let Some(to) = accounts.iter().position(|a| a.id == to_id) else {
+        return false;
+    };
+    let acc = accounts.remove(from);
+    accounts.insert(to, acc);
+    true
+}
+
+/// Move account `id` up (`delta = -1`) or down (`delta = 1`) one slot.
+pub(crate) fn shift_account(accounts: &mut Vec<Account>, id: &str, delta: isize) -> bool {
+    let Some(from) = accounts.iter().position(|a| a.id == id) else {
+        return false;
+    };
+    let target = from as isize + delta;
+    if target < 0 || target as usize >= accounts.len() || target as usize == from {
+        return false;
+    }
+    accounts.swap(from, target as usize);
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1274,5 +1667,40 @@ mod tests {
         assert_eq!(f.name, "", "name equal to email is left blank");
         assert_eq!(f.pop3_host, "pop.x.com");
         assert_eq!(account_kind(&a), "POP3");
+    }
+
+    fn dummy_acc(id: &str) -> Account {
+        Account {
+            id: id.into(),
+            name: id.into(),
+            email: format!("{id}@example.com"),
+            imap: None,
+            pop3: None,
+            smtp: None,
+            signature: None,
+            sync_exclude_folders: vec![],
+        }
+    }
+
+    #[test]
+    fn reorder_and_shift_accounts() {
+        let mut list = vec![dummy_acc("a"), dummy_acc("b"), dummy_acc("c"), dummy_acc("d")];
+        fn ids(xs: &[Account]) -> Vec<&str> { xs.iter().map(|a| a.id.as_str()).collect() }
+
+        assert!(reorder_accounts(&mut list, "c", "a"));
+        assert_eq!(ids(&list), vec!["c", "a", "b", "d"]);
+
+        assert!(reorder_accounts(&mut list, "c", "d"));
+        assert_eq!(ids(&list), vec!["a", "b", "d", "c"]);
+
+        assert!(!reorder_accounts(&mut list, "a", "a"));
+        assert!(!reorder_accounts(&mut list, "missing", "a"));
+
+        assert!(shift_account(&mut list, "d", -1));
+        assert_eq!(ids(&list), vec!["a", "d", "b", "c"]);
+        assert!(!shift_account(&mut list, "a", -1));
+        assert!(!shift_account(&mut list, "c", 1));
+        assert!(shift_account(&mut list, "a", 1));
+        assert_eq!(ids(&list), vec!["d", "a", "b", "c"]);
     }
 }

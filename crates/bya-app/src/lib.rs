@@ -20,6 +20,8 @@
 //! through callbacks / return values, never stdout.
 
 pub mod accounts;
+pub mod dedupe;
+pub mod health;
 pub mod send;
 pub mod sync;
 pub mod thunderbird;

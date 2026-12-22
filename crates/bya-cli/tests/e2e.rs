@@ -126,6 +126,214 @@ fn imap_mock(stream: TcpStream) {
     }
 }
 
+const IMAP_PREIMPORT_BODY: &[u8] = b"From: Carol <carol@example.com>\r\nTo: me@example.com\r\nSubject: Imported before sync\r\nDate: Fri, 21 Nov 1997 09:55:06 -0600\r\nMessage-ID: <preimport@example.com>\r\n\r\nHello via sync\r\n";
+
+#[test]
+fn sync_links_imported_messages_without_redownloading() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let prof = temp_profile("importsync");
+    run_ok(&prof, &["init"]);
+    let header_fetches = Arc::new(AtomicUsize::new(0));
+    let body_fetches = Arc::new(AtomicUsize::new(0));
+    let hf = header_fetches.clone();
+    let bf = body_fetches.clone();
+    let (port, server) = serve_one(move |stream| {
+        let rd = stream.try_clone().unwrap();
+        let mut w = stream;
+        let mut r = BufReader::new(rd);
+        w.write_all(b"* OK mock ready\r\n").unwrap();
+        loop {
+            let mut line = String::new();
+            if r.read_line(&mut line).unwrap() == 0 {
+                break;
+            }
+            let tag = line.split_whitespace().next().unwrap_or("a1").to_string();
+            let up = line.to_ascii_uppercase();
+            if up.contains("LOGIN") {
+                w.write_all(format!("{} OK LOGIN\r\n", tag).as_bytes())
+                    .unwrap();
+            } else if up.contains("CAPABILITY") {
+                w.write_all(
+                    format!("* CAPABILITY IMAP4rev1 UIDPLUS\r\n{} OK\r\n", tag).as_bytes(),
+                )
+                .unwrap();
+            } else if up.contains("LIST") {
+                w.write_all(
+                    format!(
+                        "* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n{} OK\r\n",
+                        tag
+                    )
+                    .as_bytes(),
+                )
+                .unwrap();
+            } else if up.contains("SELECT") {
+                w.write_all(
+                    format!(
+                        "* 1 EXISTS\r\n* 0 RECENT\r\n* OK [UIDVALIDITY 99] ok\r\n{} OK [READ-WRITE]\r\n",
+                        tag
+                    )
+                    .as_bytes(),
+                )
+                .unwrap();
+            } else if up.contains("SEARCH") {
+                w.write_all(format!("* SEARCH 555\r\n{} OK\r\n", tag).as_bytes())
+                    .unwrap();
+            } else if up.contains("FETCH") {
+                if up.contains("HEADER.FIELDS") {
+                    hf.fetch_add(1, Ordering::SeqCst);
+                    let headers = b"From: Carol <carol@example.com>\r\nTo: me@example.com\r\nSubject: Imported before sync\r\nMessage-ID: <preimport@example.com>\r\n\r\n";
+                    w.write_all(
+                        format!(
+                            "* 1 FETCH (UID 555 FLAGS () BODY[HEADER.FIELDS (MESSAGE-ID)] {{{}}}\r\n",
+                            headers.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .unwrap();
+                    w.write_all(headers).unwrap();
+                    w.write_all(format!(")\r\n{} OK\r\n", tag).as_bytes())
+                        .unwrap();
+                } else {
+                    bf.fetch_add(1, Ordering::SeqCst);
+                    w.write_all(
+                        format!(
+                            "* 1 FETCH (UID 555 FLAGS (\\Seen) BODY.PEEK[] {{{}}}\r\n",
+                            IMAP_PREIMPORT_BODY.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .unwrap();
+                    w.write_all(IMAP_PREIMPORT_BODY).unwrap();
+                    w.write_all(format!(")\r\n{} OK\r\n", tag).as_bytes())
+                        .unwrap();
+                }
+            } else if up.contains("LOGOUT") {
+                w.write_all(format!("* BYE\r\n{} OK\r\n", tag).as_bytes())
+                    .unwrap();
+                break;
+            } else {
+                w.write_all(format!("{} OK\r\n", tag).as_bytes()).unwrap();
+            }
+            w.flush().unwrap();
+        }
+    });
+    run_ok(
+        &prof,
+        &[
+            "account",
+            "add",
+            "--email",
+            "me@example.com",
+            "--name",
+            "Me",
+            "--id",
+            "me",
+            "--imap",
+            &format!("127.0.0.1:{}", port),
+            "--imap-user",
+            "me",
+            "--imap-security",
+            "plain",
+            "--password-env",
+            "BYA_TEST_PW",
+        ],
+    );
+    // Import the message before the UID map exists (Thunderbird-style raw
+    // with X-Mozilla-Status headers), then sync the same message by IMAP.
+    run_ok(&prof, &["folder", "create", "acct-me/Inbox"]);
+    let mbox_path = prof.join("preimport.mbox");
+    let mut mbox = b"From carol@example.com Fri Nov 21 09:55:06 1997\r\nX-Mozilla-Status: 0001\r\nX-Mozilla-Status2: 00000000\r\n".to_vec();
+    mbox.extend_from_slice(&IMAP_PREIMPORT_BODY[..]);
+    std::fs::write(&mbox_path, &mbox).unwrap();
+    run_ok(
+        &prof,
+        &[
+            "import-mbox",
+            mbox_path.to_str().unwrap(),
+            "--folder",
+            "acct-me/Inbox",
+        ],
+    );
+    let before = run_ok(
+        &prof,
+        &["--json", "mail", "list", "--folder", "acct-me/Inbox"],
+    );
+    let vb: serde_json::Value = serde_json::from_str(&before).unwrap();
+    assert_eq!(vb.as_array().unwrap().len(), 1, "imported: {}", before);
+
+    let out = run_ok(&prof, &["sync", "--imap"]);
+    assert!(out.contains("0 new"), "sync must link not add: {}", out);
+    server.join().unwrap();
+    assert_eq!(header_fetches.load(Ordering::SeqCst), 1);
+    assert_eq!(body_fetches.load(Ordering::SeqCst), 0, "body not re-fetched");
+    let after = run_ok(
+        &prof,
+        &["--json", "mail", "list", "--folder", "acct-me/Inbox"],
+    );
+    let va: serde_json::Value = serde_json::from_str(&after).unwrap();
+    assert_eq!(va.as_array().unwrap().len(), 1, "after sync: {}", after);
+    let map = std::fs::read_to_string(prof.join("sync/me-imap.json")).unwrap();
+    assert!(map.contains("INBOX#99#555"), "UID mapped: {}", map);
+    let _ = std::fs::remove_dir_all(&prof);
+}
+
+#[test]
+fn dedupe_cli_moves_duplicates_to_backup() {
+    let prof = temp_profile("dedupe");
+    run_ok(&prof, &["init"]);
+    let mbox = b"From a@example.com Fri Nov 21 09:55:06 1997\r\nFrom: a@example.com\r\nTo: me@example.com\r\nMessage-ID: <dup-cli@example.com>\r\nSubject: Dupe CLI\r\n\r\nbody\r\n";
+    let mbox_path = prof.join("dup.mbox");
+    std::fs::write(&mbox_path, mbox).unwrap();
+    run_ok(&prof, &["import-mbox", mbox_path.to_str().unwrap(), "--folder", "Inbox"]);
+    let cur = prof.join("Mail/Inbox/cur");
+    let orig = std::fs::read_dir(&cur)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let orig_name = orig.file_name().unwrap().to_string_lossy().into_owned();
+    let suffix = orig_name
+        .split_once(':')
+        .map(|(_, s)| format!(":{}", s))
+        .unwrap_or_default();
+    std::fs::copy(&orig, cur.join(format!("copykey.bya{}", suffix))).unwrap();
+
+    let before = run_ok(&prof, &["--json", "mail", "list", "--folder", "Inbox"]);
+    let vb: serde_json::Value = serde_json::from_str(&before).unwrap();
+    assert_eq!(vb.as_array().unwrap().len(), 2, "fixture duplicate: {}", before);
+
+    let dry = run_ok(&prof, &["mail", "dedupe", "--folder", "Inbox", "--dry-run"]);
+    assert!(dry.contains("would move 1 duplicate"), "{}", dry);
+    let still = run_ok(&prof, &["--json", "mail", "list", "--folder", "Inbox"]);
+    let vs: serde_json::Value = serde_json::from_str(&still).unwrap();
+    assert_eq!(vs.as_array().unwrap().len(), 2);
+
+    let backup = prof.join("dedupe-backup");
+    let out = run_ok(
+        &prof,
+        &[
+            "mail",
+            "dedupe",
+            "--folder",
+            "Inbox",
+            "--backup",
+            backup.to_str().unwrap(),
+        ],
+    );
+    assert!(out.contains("moved 1 duplicate"), "{}", out);
+    assert!(backup.join("manifest.json").is_file());
+    assert!(backup.join("Inbox").is_dir());
+    let after = run_ok(&prof, &["--json", "mail", "list", "--folder", "Inbox"]);
+    let va: serde_json::Value = serde_json::from_str(&after).unwrap();
+    assert_eq!(va.as_array().unwrap().len(), 1, "after dedupe: {}", after);
+    // Running again is a no-op.
+    let again = run_ok(&prof, &["mail", "dedupe", "--folder", "Inbox"]);
+    assert!(again.contains("no duplicate messages found"), "{}", again);
+    let _ = std::fs::remove_dir_all(&prof);
+}
+
 fn smtp_capture_mock() -> (u16, Arc<Mutex<Vec<u8>>>, thread::JoinHandle<()>) {
     let captured = Arc::new(Mutex::new(Vec::new()));
     let cap = captured.clone();

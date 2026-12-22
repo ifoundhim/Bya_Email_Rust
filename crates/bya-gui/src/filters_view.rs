@@ -640,6 +640,9 @@ impl ByaMailApp {
             let _ = tx.send(PendingResult {
                 text,
                 new_mail: Vec::new(),
+                new_unread: Vec::new(),
+                sync_errors: Vec::new(),
+                synced_accounts: Vec::new(),
                 notify: false,
             });
         });

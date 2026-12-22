@@ -269,6 +269,20 @@ impl TokenStore {
     }
 }
 
+/// Whether a completed browser sign-in (a non-empty refresh token) is
+/// stored for `cfg`. Local check only — no network request; a token
+/// revoked on the provider side still reads as connected until the next
+/// refresh/sync reports the auth error.
+pub fn has_stored_sign_in(cfg: &ServerConfig, profile_dir: &Path) -> bool {
+    if cfg.oauth.is_none() {
+        return false;
+    }
+    TokenStore::load(&store_path(profile_dir))
+        .entries
+        .get(&key_for(cfg))
+        .is_some_and(|e| !e.refresh_token.is_empty())
+}
+
 /// Persist tokens obtained from a completed loopback sign-in.
 pub fn save_tokens(
     profile_dir: &Path,
@@ -1204,6 +1218,33 @@ mod tests {
             );
         }
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn stored_sign_in_status() {
+        let dir =
+            std::env::temp_dir().join(format!("bya-oauth-status-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = ServerConfig {
+            host: "imap.gmail.com".into(),
+            port: 993,
+            security: bya_core::Security::Tls,
+            username: "me@gmail.com".into(),
+            password_env: None,
+            password_keychain: None,
+            oauth: Some(bya_core::OAuthConfig {
+                provider: OAuthProvider::Google,
+                client_id: "cid".into(),
+                client_secret_env: "S".into(),
+            }),
+        };
+        assert!(!has_stored_sign_in(&cfg, &dir));
+        save_tokens(&dir, &cfg, "r1".into(), "a1".into(), 42).unwrap();
+        assert!(has_stored_sign_in(&cfg, &dir));
+        let mut no_oauth = cfg.clone();
+        no_oauth.oauth = None;
+        assert!(!has_stored_sign_in(&no_oauth, &dir));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

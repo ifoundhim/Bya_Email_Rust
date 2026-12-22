@@ -19,10 +19,12 @@ use crate::{AppError, AppResult};
 use bya_core::filters::FilterRule;
 use bya_core::*;
 use bya_proto::{authenticate_imap, authenticate_pop3, connect_imap, connect_pop3};
-use bya_store::{Store, UidMap};
+use bya_store::{message_id_from_raw, normalize_message_id, Store, UidMap};
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 /// When CalDAV runs as part of a sync.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -89,6 +91,18 @@ pub enum SyncEvent {
         /// New messages a filter rule matched (moved, flagged, …).
         filtered: usize,
     },
+    /// Newly downloaded unread messages that landed in a mail folder
+    /// (after filters and junk classification), grouped by local folder.
+    NewUnread {
+        account: String,
+        folder: String,
+        message_ids: Vec<String>,
+    },
+    /// Non-fatal per-account sync error (other accounts keep syncing).
+    Error {
+        account: String,
+        error: String,
+    },
     Calendar {
         account: String,
         result: Result<usize, String>,
@@ -114,6 +128,18 @@ impl std::fmt::Display for SyncEvent {
                 }
                 Ok(())
             }
+            SyncEvent::NewUnread {
+                account,
+                folder,
+                message_ids,
+            } => write!(
+                f,
+                "New unread {} ({}): {}",
+                account,
+                folder,
+                message_ids.len()
+            ),
+            SyncEvent::Error { account, error } => write!(f, "Error {}: {}", account, error),
             SyncEvent::Calendar {
                 account,
                 result: Ok(n),
@@ -154,9 +180,10 @@ pub(crate) fn lock_account(profile_dir: &Path, account_id: &str) -> AppResult<Ac
     }
 }
 
-/// Sync `accounts` (normally `profile.accounts`, or one selected
-/// account). Stops at the first failing account; `on_event` has
-/// already seen everything that succeeded before it.
+/// Sync `accounts` (normally `profile.accounts`, or a selected subset).
+/// Continues past individual account failures so one broken account
+/// never blocks the remaining accounts; emits [`SyncEvent::Error`] for
+/// each failure and returns an error summary at the end if any failed.
 pub fn sync_accounts(
     store: &Store,
     profile_dir: &Path,
@@ -169,33 +196,46 @@ pub fn sync_accounts(
     let junk = junk_filter_enabled(profile_dir).then_some((&junk_filter, &whitelist));
     let rules = bya_core::filters::load_filters(profile_dir);
     let mut totals = SyncTotals::default();
+    let mut errors: Vec<(String, String)> = Vec::new();
     for acc in accounts {
-        let _lock = lock_account(profile_dir, &acc.id)?;
-        let mut mail = |protocol: MailProtocol, c: NewMail| {
-            totals.new += c.new;
-            totals.junk += c.junk;
-            totals.filtered += c.filtered;
-            on_event(&SyncEvent::Mail {
-                account: acc.id.clone(),
-                protocol,
-                new: c.new,
-                junk: c.junk,
-                filtered: c.filtered,
-            });
+        let _lock = match lock_account(profile_dir, &acc.id) {
+            Ok(l) => l,
+            Err(e) => {
+                let msg = e.to_string();
+                on_event(&SyncEvent::Error {
+                    account: acc.id.clone(),
+                    error: msg.clone(),
+                });
+                errors.push((acc.id.clone(), msg));
+                continue;
+            }
         };
+        let mut mail_failed = false;
         if opts.mail && !opts.explicit_pop3 {
             if let Some(cfg) = &acc.imap {
-                let r = sync_imap(store, profile_dir, acc, cfg, junk, &rules)
-                    .map_err(|e| context("IMAP", &acc.id, e))?;
-                mail(MailProtocol::Imap, r);
+                match sync_imap(store, profile_dir, acc, cfg, junk, &rules)
+                    .map_err(|e| context("IMAP", &acc.id, e))
+                {
+                    Ok(r) => emit_mail(&acc.id, MailProtocol::Imap, r, &mut totals, on_event),
+                    Err(e) => {
+                        let msg = e.to_string();
+                        on_event(&SyncEvent::Error {
+                            account: acc.id.clone(),
+                            error: msg.clone(),
+                        });
+                        errors.push((acc.id.clone(), msg));
+                        mail_failed = true;
+                    }
+                }
             }
         }
         // POP3 only as fallback when IMAP isn't configured (or POP3 was
         // asked for explicitly): both deliver the same mailbox, so
         // syncing both duplicates Inbox. See Account::should_sync_pop3.
-        if opts.mail && acc.should_sync_pop3(opts.explicit_imap, opts.explicit_pop3) {
+        if !mail_failed && opts.mail && acc.should_sync_pop3(opts.explicit_imap, opts.explicit_pop3)
+        {
             if let Some(cfg) = &acc.pop3 {
-                let r = sync_pop3(
+                match sync_pop3(
                     store,
                     profile_dir,
                     acc,
@@ -204,8 +244,18 @@ pub fn sync_accounts(
                     &rules,
                     opts.delete_from_server,
                 )
-                .map_err(|e| context("POP3", &acc.id, e))?;
-                mail(MailProtocol::Pop3, r);
+                .map_err(|e| context("POP3", &acc.id, e))
+                {
+                    Ok(r) => emit_mail(&acc.id, MailProtocol::Pop3, r, &mut totals, on_event),
+                    Err(e) => {
+                        let msg = e.to_string();
+                        on_event(&SyncEvent::Error {
+                            account: acc.id.clone(),
+                            error: msg.clone(),
+                        });
+                        errors.push((acc.id.clone(), msg));
+                    }
+                }
             }
         }
         let calendar = match opts.calendar {
@@ -223,10 +273,12 @@ pub fn sync_accounts(
             let result = bya_calendar::sync::sync_account(profile_dir, acc);
             if opts.calendar == CalendarSync::Required {
                 if let Err(e) = &result {
-                    return Err(AppError::Msg(format!(
-                        "CalDAV sync {} failed: {}",
-                        acc.id, e
-                    )));
+                    let msg = format!("CalDAV sync {} failed: {}", acc.id, e);
+                    on_event(&SyncEvent::Error {
+                        account: acc.id.clone(),
+                        error: msg.clone(),
+                    });
+                    errors.push((acc.id.clone(), msg));
                 }
             }
             on_event(&SyncEvent::Calendar {
@@ -237,8 +289,10 @@ pub fn sync_accounts(
     }
     // Drop journaled message ops whose key is now known to no
     // account and no longer present locally (POP3/local-only
-    // messages, ops superseded before any IMAP sync).
-    if !store.journal_ops().is_empty() {
+    // messages, ops superseded before any IMAP sync). Only prune
+    // when every account synced cleanly so a failed account never
+    // loses pending journal ops.
+    if errors.is_empty() && !store.journal_ops().is_empty() {
         let mut known: HashSet<String> = HashSet::new();
         if let Ok(folders) = store.list_folders() {
             for f in &folders {
@@ -259,7 +313,52 @@ pub fn sync_accounts(
         }
         bya_store::condstore::prune_journal(store, &known);
     }
+    if !errors.is_empty() {
+        let summary = if errors.len() == 1 {
+            errors[0].1.clone()
+        } else {
+            format!(
+                "{} of {} account(s) failed: {}",
+                errors.len(),
+                accounts.len(),
+                errors
+                    .iter()
+                    .map(|(id, e)| format!("{id} ({e})"))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            )
+        };
+        return Err(AppError::Msg(summary));
+    }
     Ok(totals)
+}
+
+fn emit_mail(
+    account: &str,
+    protocol: MailProtocol,
+    c: NewMail,
+    totals: &mut SyncTotals,
+    on_event: &mut dyn FnMut(&SyncEvent),
+) {
+    totals.new += c.new;
+    totals.junk += c.junk;
+    totals.filtered += c.filtered;
+    on_event(&SyncEvent::Mail {
+        account: account.to_string(),
+        protocol,
+        new: c.new,
+        junk: c.junk,
+        filtered: c.filtered,
+    });
+    for (folder, message_ids) in c.new_unread {
+        if !message_ids.is_empty() {
+            on_event(&SyncEvent::NewUnread {
+                account: account.to_string(),
+                folder,
+                message_ids,
+            });
+        }
+    }
 }
 
 fn context(kind: &str, account: &str, e: AppError) -> AppError {
@@ -281,12 +380,31 @@ fn require_password(cfg: &ServerConfig, kind: &str, acct: &str) -> AppResult<()>
 
 type Junk<'a> = Option<(&'a SpamFilter, &'a AddressBook)>;
 
+/// True for folders that should trigger "new mail" highlights (excludes
+/// Junk, Trash, Sent, Drafts, Outbox and Archive, matching Thunderbird).
+pub fn is_new_mail_folder(folder: &str) -> bool {
+    !matches!(
+        special_folder(folder),
+        Some(
+            SpecialFolder::Junk
+                | SpecialFolder::Trash
+                | SpecialFolder::Sent
+                | SpecialFolder::Drafts
+                | SpecialFolder::Outbox
+                | SpecialFolder::Archive
+        )
+    )
+}
+
 /// Per-protocol counts of newly downloaded mail.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct NewMail {
     new: usize,
     junk: usize,
     filtered: usize,
+    /// Newly arrived unread message IDs keyed by their final local folder
+    /// (after filters and junk classification).
+    new_unread: HashMap<String, Vec<String>>,
 }
 
 /// New-mail pipeline for one just-stored message (Thunderbird order:
@@ -299,27 +417,38 @@ fn process_new_message(
     rules: &[FilterRule],
     folder: &str,
     key: &str,
+    initial_flags: Flags,
     counts: &mut NewMail,
 ) {
     counts.new += 1;
-    if special_folder(folder) != Some(SpecialFolder::Inbox) {
-        return;
+    let mut final_folder = folder.to_string();
+    let mut final_flags = initial_flags;
+    if special_folder(folder) == Some(SpecialFolder::Inbox) {
+        if let Ok((plan, dest)) = store.apply_filters(rules, Some(account), folder, key, false) {
+            if !plan.is_empty() {
+                counts.filtered += 1;
+            }
+            final_flags = plan.apply_flags(final_flags);
+            final_folder = dest;
+        }
+        if final_folder.eq_ignore_ascii_case(folder) {
+            if let Some((filter, whitelist)) = junk {
+                if store
+                    .classify_new_message(filter, whitelist, folder, key)
+                    .unwrap_or(false)
+                {
+                    counts.junk += 1;
+                    return;
+                }
+            }
+        }
     }
-    if let Ok((plan, dest)) = store.apply_filters(rules, Some(account), folder, key, false) {
-        if !plan.is_empty() {
-            counts.filtered += 1;
-        }
-        if !dest.eq_ignore_ascii_case(folder) {
-            return;
-        }
-    }
-    if let Some((filter, whitelist)) = junk {
-        if store
-            .classify_new_message(filter, whitelist, folder, key)
-            .unwrap_or(false)
-        {
-            counts.junk += 1;
-        }
+    if final_flags.is_unread() && is_new_mail_folder(&final_folder) {
+        counts
+            .new_unread
+            .entry(final_folder)
+            .or_default()
+            .push(key.to_string());
     }
 }
 
@@ -358,6 +487,42 @@ fn remove_vanished(
         }
     }
     gone.len()
+}
+
+/// Local `Message-ID -> (Maildir key, local flags)` index for deduping
+/// server messages against mail already present locally (for example a
+/// Thunderbird import that preceded the IMAP UID map). When a folder
+/// already contains duplicate copies, prefer a key referenced by the UID
+/// map so an existing mapping stays valid.
+fn local_message_id_index(
+    store: &Store,
+    folder: &str,
+    preferred_keys: &HashSet<String>,
+) -> HashMap<String, (String, Flags)> {
+    let mut out: HashMap<String, (String, Flags, bool)> = HashMap::new();
+    for m in store.list_messages(folder).unwrap_or_default() {
+        let Some(mid) = m
+            .message_id
+            .as_deref()
+            .and_then(normalize_message_id)
+        else {
+            continue;
+        };
+        let preferred = preferred_keys.contains(&m.id);
+        match out.get(&mid) {
+            Some((_, _, true)) => {}
+            Some((_, _, false)) if preferred => {
+                out.insert(mid, (m.id, m.flags, true));
+            }
+            Some(_) => {}
+            None => {
+                out.insert(mid, (m.id, m.flags, preferred));
+            }
+        }
+    }
+    out.into_iter()
+        .map(|(mid, (key, flags, _))| (mid, (key, flags)))
+        .collect()
 }
 
 fn sync_imap(
@@ -409,6 +574,7 @@ fn sync_imap(
         }
     }
     let mut counts = NewMail::default();
+    let mapped_keys: HashSet<String> = uidmap.entries.values().cloned().collect();
     // Remote → local folder names (special-use folders become the
     // local Sent/Drafts/Trash/Junk/Archive; see map_remote_folders).
     let local_names: HashMap<String, String> = map_remote_folders(&remote).into_iter().collect();
@@ -520,6 +686,60 @@ fn sync_imap(
                 missing.push(u);
             }
         }
+        let uv = info.uidvalidity.unwrap_or(0);
+        // Avoid downloading a body for messages already stored locally
+        // (e.g. Thunderbird import before the UID map existed): fetch only
+        // their Message-ID header, link the server UID to the existing
+        // Maildir key, and take the server flags/keywords as baseline.
+        if !missing.is_empty() {
+            let local_index = local_message_id_index(store, &local, &mapped_keys);
+            if !local_index.is_empty() {
+                let mut matched: HashSet<u32> = HashSet::new();
+                for chunk in missing.chunks(500) {
+                    let fetched = client.fetch_uids(
+                        chunk,
+                        "(UID FLAGS BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])",
+                    )?;
+                    for fm in fetched {
+                        let Some(uid) = fm.uid else { continue };
+                        let Some(raw) = fm.raw.as_deref() else {
+                            continue;
+                        };
+                        let Some(mid) = message_id_from_raw(raw) else {
+                            continue;
+                        };
+                        let Some((key, local_flags)) = local_index.get(&mid).cloned() else {
+                            continue;
+                        };
+                        // Server flags are the baseline; keep local
+                        // star/answered/draft marks so they still push.
+                        let merge_bits = Flags::ANSWERED.0 | Flags::FLAGGED.0 | Flags::DRAFT.0;
+                        let mut flags = fm.flags;
+                        flags.insert(Flags(local_flags.0 & merge_bits));
+                        if flags != local_flags {
+                            let _ = store.set_flags(&local, &key, flags);
+                        }
+                        let kws = bya_core::tags::tag_keywords(
+                            fm.keywords.iter().map(|k| k.as_str()),
+                        );
+                        for tag in &kws {
+                            let _ = store.add_tags(&key, &[tag]);
+                        }
+                        cond_state.record_flags(rf, uv, uid, fm.flags);
+                        cond_state.record_keywords(rf, uv, uid, &kws);
+                        uidmap.entries.insert(format!("{}{}", prefix, uid), key);
+                        matched.insert(uid);
+                    }
+                }
+                if !matched.is_empty() {
+                    missing.retain(|u| !matched.contains(u));
+                    // Persist newly linked UIDs before the body download
+                    // below, so a later failure cannot link them again.
+                    uidmap.save(&map_path)?;
+                    let _ = cond_state.save(&cond_path);
+                }
+            }
+        }
         // Size prefetch (no literals), then byte-bounded batches
         // (≤8 MiB; oversized messages alone) fetched one literal at a
         // time straight into Maildir tmp/.
@@ -534,7 +754,6 @@ fn sync_imap(
             8 * 1024 * 1024,
         ) {
             let rf_key = rf.to_string();
-            let uv = info.uidvalidity.unwrap_or(0);
             client.fetch_uids_each(
                 &batch,
                 "(UID FLAGS INTERNALDATE BODY.PEEK[])",
@@ -551,7 +770,7 @@ fn sync_imap(
                     if !kws.is_empty() {
                         let _ = store.set_tags(&key, &kws);
                     }
-                    process_new_message(store, &acc.id, junk, rules, &local, &key, &mut counts);
+                    process_new_message(store, &acc.id, junk, rules, &local, &key, meta.flags, &mut counts);
                     // The flags just downloaded are the baseline a
                     // later local toggle is diffed against.
                     cond_state.record_flags(&rf_key, uv, uid, meta.flags);
@@ -593,13 +812,29 @@ fn sync_pop3(
     authenticate_pop3(&mut client, cfg, profile_dir)?;
     let uidls = client.uidl()?;
     let mut counts = NewMail::default();
+    let preferred_keys: HashSet<String> = uidmap.entries.values().cloned().collect();
+    let mut local_index = local_message_id_index(store, &inbox, &preferred_keys);
     for (num, uidl) in &uidls {
         if uidmap.entries.contains_key(uidl) {
             continue;
         }
         let raw = client.retr(*num)?;
+        if let Some(mid) = message_id_from_raw(&raw) {
+            if let Some((key, _flags)) = local_index.get(&mid).cloned() {
+                // Already imported/stored locally: map this UIDL to the
+                // existing message instead of adding a duplicate file.
+                uidmap.entries.insert(uidl.clone(), key);
+                if delete_from_server {
+                    let _ = client.dele(*num);
+                }
+                continue;
+            }
+        }
         let key = store.add_message(&inbox, &raw, Flags::default())?;
-        process_new_message(store, &acc.id, junk, rules, &inbox, &key, &mut counts);
+        if let Some(mid) = message_id_from_raw(&raw) {
+            local_index.insert(mid, (key.clone(), Flags::default()));
+        }
+        process_new_message(store, &acc.id, junk, rules, &inbox, &key, Flags::default(), &mut counts);
         uidmap.entries.insert(uidl.clone(), key);
         if delete_from_server {
             let _ = client.dele(*num);
@@ -610,12 +845,16 @@ fn sync_pop3(
     Ok(counts)
 }
 
-/// Background IMAP IDLE watcher (INBOX only): blocks in IDLE per
-/// account; on any notification, signals the caller (which runs a
-/// normal sync) and re-IDLEs. Exits when the receiver is dropped or the
-/// profile snapshot has no IMAP accounts. Accounts added after the
-/// watcher starts are picked up when it is restarted.
-pub fn watch_imap(profile_dir: &Path, profile: &Profile, tx: std::sync::mpsc::Sender<()>) {
+/// Background IMAP IDLE watcher (INBOX only): spawns one lightweight
+/// thread per IMAP account so IDLE on a quiet account never blocks push
+/// alerts on the other accounts. Sends the `account_id` that received a
+/// push notification. Exits when `stop` is set or `tx` is dropped.
+pub fn watch_imap(
+    profile_dir: &Path,
+    profile: &Profile,
+    tx: std::sync::mpsc::Sender<String>,
+    stop: Arc<AtomicBool>,
+) {
     let accounts: Vec<Account> = profile
         .accounts
         .iter()
@@ -625,39 +864,95 @@ pub fn watch_imap(profile_dir: &Path, profile: &Profile, tx: std::sync::mpsc::Se
     if accounts.is_empty() {
         return;
     }
-    'outer: loop {
-        for acc in &accounts {
-            let Some(cfg) = &acc.imap else { continue };
-            let Ok(mut client) = connect_imap(cfg) else {
-                continue;
-            };
-            if authenticate_imap(&mut client, cfg, profile_dir).is_err() {
-                continue;
+    let mut handles = Vec::with_capacity(accounts.len());
+    for (idx, acc) in accounts.into_iter().enumerate() {
+        let dir = profile_dir.to_path_buf();
+        let tx = tx.clone();
+        let stop = stop.clone();
+        handles.push(std::thread::spawn(move || {
+            // Stagger initial connects so dozens of accounts don't burst together.
+            if idx > 0 {
+                let stagger = std::time::Duration::from_millis((idx as u64) * 300);
+                if sleep_interruptible(stagger, &stop) {
+                    return;
+                }
             }
-            let caps = client.capabilities().unwrap_or_default();
-            if !caps.iter().any(|c| c.eq_ignore_ascii_case("IDLE")) {
-                continue;
-            }
-            if client.select("INBOX").is_err() {
-                continue;
-            }
-            match client.idle(std::time::Duration::from_secs(25 * 60)) {
-                Ok(lines) if !lines.is_empty() => {
-                    let _ = client.logout();
-                    if tx.send(()).is_err() {
+            let Some(cfg) = &acc.imap else { return };
+            loop {
+                if stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                // Accounts without credentials yet: sleep quietly instead of hammering.
+                if cfg.oauth.is_none() && cfg.password().is_none() {
+                    if sleep_interruptible(std::time::Duration::from_secs(300), &stop) {
                         return;
                     }
-                    continue 'outer;
+                    continue;
                 }
-                _ => {
+                let Ok(mut client) = connect_imap(cfg) else {
+                    if sleep_interruptible(std::time::Duration::from_secs(60), &stop) {
+                        return;
+                    }
+                    continue;
+                };
+                if authenticate_imap(&mut client, cfg, &dir).is_err() {
                     let _ = client.logout();
+                    if sleep_interruptible(std::time::Duration::from_secs(120), &stop) {
+                        return;
+                    }
+                    continue;
+                }
+                let caps = client.capabilities().unwrap_or_default();
+                if !caps.iter().any(|c| c.eq_ignore_ascii_case("IDLE")) {
+                    let _ = client.logout();
+                    // No IDLE support on this server: rely on interval sync.
+                    return;
+                }
+                if client.select("INBOX").is_err() {
+                    let _ = client.logout();
+                    if sleep_interruptible(std::time::Duration::from_secs(60), &stop) {
+                        return;
+                    }
+                    continue;
+                }
+                match client.idle(std::time::Duration::from_secs(25 * 60)) {
+                    Ok(lines) if !lines.is_empty() => {
+                        let _ = client.logout();
+                        if stop.load(Ordering::Relaxed) || tx.send(acc.id.clone()).is_err() {
+                            return;
+                        }
+                    }
+                    Ok(_) => {
+                        let _ = client.logout();
+                    }
+                    Err(_) => {
+                        let _ = client.logout();
+                        if sleep_interruptible(std::time::Duration::from_secs(30), &stop) {
+                            return;
+                        }
+                    }
                 }
             }
-        }
-        // Nothing notified (timeouts / unreachable / no IDLE support):
-        // back off instead of busy-looping reconnects.
-        std::thread::sleep(std::time::Duration::from_secs(30));
+        }));
     }
+    drop(tx);
+    for h in handles {
+        let _ = h.join();
+    }
+}
+
+fn sleep_interruptible(dur: std::time::Duration, stop: &AtomicBool) -> bool {
+    let step = std::time::Duration::from_secs(1);
+    let mut remaining = dur;
+    while !remaining.is_zero() {
+        if stop.load(Ordering::Relaxed) {
+            return true;
+        }
+        let s = remaining.min(step);
+        std::thread::sleep(s);
+        remaining = remaining.saturating_sub(s);
+    }
+    stop.load(Ordering::Relaxed)
 }
 
 #[cfg(test)]
@@ -772,5 +1067,55 @@ mod tests {
             result: Ok(2),
         };
         assert_eq!(e.to_string(), "CalDAV a: 2 calendar change(s) applied");
+        let e = SyncEvent::NewUnread {
+            account: "a".into(),
+            folder: "a/Inbox".into(),
+            message_ids: vec!["1".into(), "2".into()],
+        };
+        assert_eq!(e.to_string(), "New unread a (a/Inbox): 2");
+        let e = SyncEvent::Error {
+            account: "b".into(),
+            error: "auth failed".into(),
+        };
+        assert_eq!(e.to_string(), "Error b: auth failed");
+    }
+
+    #[test]
+    fn local_message_id_index_prefers_uid_mapped_copy() {
+        let root = std::env::temp_dir().join(format!("bya-app-idindex-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = Store::new(&root);
+        store.init().unwrap();
+        let raw = b"From: a@x\r\nMessage-ID: <same@x>\r\nSubject: hi\r\n\r\nbody\r\n";
+        let imported = store
+            .add_message("Inbox", raw, Flags::SEEN)
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let synced = store
+            .add_message("Inbox", raw, Flags::default())
+            .unwrap();
+        let mut preferred = HashSet::new();
+        preferred.insert(synced.clone());
+        let idx = local_message_id_index(&store, "Inbox", &preferred);
+        let (key, flags) = idx.get("same@x").expect("indexed by Message-ID");
+        assert_eq!(key, &synced);
+        assert!(flags.is_unread());
+        // Without a preferred key it still returns one existing copy.
+        let idx2 = local_message_id_index(&store, "Inbox", &HashSet::new());
+        assert!(idx2.contains_key("same@x"));
+        assert_ne!(imported, synced);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn new_mail_folder_excludes_non_inbox_specials() {
+        assert!(is_new_mail_folder("acct/Inbox"));
+        assert!(is_new_mail_folder("acct/Work"));
+        assert!(!is_new_mail_folder("acct/Junk"));
+        assert!(!is_new_mail_folder("acct/Spam"));
+        assert!(!is_new_mail_folder("acct/Trash"));
+        assert!(!is_new_mail_folder("acct/Sent"));
+        assert!(!is_new_mail_folder("acct/Drafts"));
+        assert!(!is_new_mail_folder("acct/Archive"));
     }
 }

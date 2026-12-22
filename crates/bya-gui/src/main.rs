@@ -20,6 +20,7 @@ mod accounts_view;
 mod calendar_view;
 mod compose;
 mod filters_view;
+mod folder_icons;
 mod html_view;
 mod remote_images;
 mod tags_view;
@@ -72,6 +73,22 @@ impl gpui::AssetSource for AppAssets {
         if path == "icons/icon.png" {
             return Ok(Some(std::borrow::Cow::Borrowed(APP_ICON)));
         }
+        let folder_icon: Option<&'static [u8]> = match path {
+            "icons/folder-icons/inbox.png" => Some(include_bytes!("../assets/folder-icons/inbox.png")),
+            "icons/folder-icons/drafts.png" => Some(include_bytes!("../assets/folder-icons/drafts.png")),
+            "icons/folder-icons/sent.png" => Some(include_bytes!("../assets/folder-icons/sent.png")),
+            "icons/folder-icons/spam.png" => Some(include_bytes!("../assets/folder-icons/spam.png")),
+            "icons/folder-icons/trash.png" => Some(include_bytes!("../assets/folder-icons/trash.png")),
+            "icons/folder-icons/archive.png" => Some(include_bytes!("../assets/folder-icons/archive.png")),
+            "icons/folder-icons/outbox.png" => Some(include_bytes!("../assets/folder-icons/outbox.png")),
+            "icons/folder-icons/clock.png" => Some(include_bytes!("../assets/folder-icons/clock.png")),
+            "icons/folder-icons/folder.png" => Some(include_bytes!("../assets/folder-icons/folder.png")),
+            "icons/folder-icons/account.png" => Some(include_bytes!("../assets/folder-icons/account.png")),
+            _ => None,
+        };
+        if let Some(bytes) = folder_icon {
+            return Ok(Some(std::borrow::Cow::Borrowed(bytes)));
+        }
         gpui_kit::assets::AllAssets.load(path)
     }
 
@@ -79,6 +96,16 @@ impl gpui::AssetSource for AppAssets {
         let mut paths = gpui_kit::assets::AllAssets.list(path)?;
         if path.is_empty() || path == "icons" {
             paths.push(SharedString::from("icons/icon.png"));
+        }
+        if path.is_empty() || path == "icons/folder-icons" {
+            for name in [
+                "account", "archive", "clock", "drafts", "folder", "inbox", "outbox", "sent",
+                "spam", "trash",
+            ] {
+                paths.push(SharedString::from(format!(
+                    "icons/folder-icons/{name}.png"
+                )));
+            }
         }
         Ok(paths)
     }
@@ -271,14 +298,14 @@ fn app_menus(st: MenuState) -> Vec<gpui::Menu> {
 /// Fixed pane widths in logical px. One source for the layout and for the
 /// text-fit budgets (`ellipsize`) that must agree with it. The
 /// reading pane takes the surplus.
-const RAIL_W: f32 = 68.0;
-const FOLDER_PANE_W: f32 = 300.0;
+const RAIL_W: f32 = 46.0;
+const FOLDER_PANE_W: f32 = 286.0;
 /// Bounds for the draggable sidebar width and message-list height.
 const MIN_SIDEBAR_W: f32 = 180.0;
 const MIN_CONTENT_W: f32 = 360.0;
 const MIN_LIST_H: f32 = 120.0;
 /// Message-list table columns.
-const STATUS_COL_W: f32 = 72.0;
+const STATUS_COL_W: f32 = 76.0;
 const MIN_SENDER_COL_W: f32 = 90.0;
 const MIN_SUBJECT_COL_W: f32 = 120.0;
 const MIN_DATE_COL_W: f32 = 96.0;
@@ -287,10 +314,10 @@ const MIN_DATE_COL_W: f32 = 96.0;
 /// estimate falls back to it when no window width is available.
 const LIST_PANE_W: f32 = 340.0;
 /// Default height of the message list above the full-width reading pane.
-const LIST_PANE_H: f32 = 405.0;
+const LIST_PANE_H: f32 = 386.0;
 /// Settings sheet size, shared by its General and Accounts tabs so
 /// switching tabs doesn't resize the sheet.
-const SETTINGS_W: f32 = 720.0;
+const SETTINGS_W: f32 = 780.0;
 const SETTINGS_H: f32 = 640.0;
 
 // ------------------------------------------------------------------ palette
@@ -302,7 +329,10 @@ struct Palette {
     muted: Hsla,
     faint: Hsla,
     border: Hsla,
+    input: Hsla,
     sidebar: Hsla,
+    sidebar_selected: Hsla,
+    rail: Hsla,
     hover: Hsla,
     danger: Hsla,
     danger_bg: Hsla,
@@ -312,6 +342,7 @@ struct Palette {
     accent_fg: Hsla,
     surface: Hsla,
     soft: Hsla,
+    canvas: Hsla,
 }
 
 fn palette(cx: &App) -> Palette {
@@ -321,7 +352,10 @@ fn palette(cx: &App) -> Palette {
         muted: t.muted_foreground,
         faint: t.muted_foreground.opacity(0.65),
         border: t.border,
+        input: t.input,
         sidebar: t.sidebar,
+        sidebar_selected: t.sidebar_accent,
+        rail: t.muted,
         hover: t.list_hover,
         danger: t.danger,
         danger_bg: t.danger.opacity(0.12),
@@ -330,7 +364,8 @@ fn palette(cx: &App) -> Palette {
         accent: t.primary,
         accent_fg: t.primary_foreground,
         surface: t.background,
-        soft: t.muted,
+        soft: t.secondary,
+        canvas: t.secondary,
     }
 }
 
@@ -377,6 +412,42 @@ fn invite_when(start: i64, end: i64, all_day: bool) -> String {
         format!("{} {} – {} {}", sd, st, ed, et)
     }
 }
+/// Localised display name for a folder path (pt-BR Thunderbird labels for
+/// the special folders, original leaf for everything else).
+fn folder_ui_name(folder: &str) -> String {
+    let rel = unscoped_folder(folder);
+    let (prefix, leaf) = match rel.rsplit_once('/') {
+        Some((p, l)) => (Some(p), l),
+        None => (None, rel),
+    };
+    let mapped = match leaf.trim().to_ascii_lowercase().as_str() {
+        "inbox" => "Entrada",
+        "drafts" | "draft" => "Rascunhos",
+        "sent" => "Enviadas",
+        "sent mail" | "sent messages" | "sent items" | "e-mails enviados" => "E-mails enviados",
+        "trash" | "deleted messages" | "deleted items" | "bin" => "Lixeira",
+        "junk" | "spam" => "Spam",
+        "archive" | "archives" => "Arquivo Morto",
+        _ => leaf,
+    };
+    match prefix {
+        Some(p) => format!("{p}/{mapped}"),
+        None => mapped.to_string(),
+    }
+}
+
+fn format_count(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push('.');
+        }
+        out.push(ch);
+    }
+    out
+}
+
 fn fmt_size(n: u64) -> String {
     if n < 1024 {
         format!("{} B", n)
@@ -566,6 +637,8 @@ struct AccountForm {
     incoming_pop3: bool,
     /// Browser (OAuth) sign-in instead of a password.
     use_oauth: bool,
+    /// A refresh token for the edited account's OAuth servers is on disk.
+    oauth_connected: bool,
     show_advanced: bool,
 }
 
@@ -897,11 +970,8 @@ fn cmp_text_ci(a: &str, b: &str) -> std::cmp::Ordering {
 }
 
 /// Message-list date for a local wall-clock timestamp: time for today,
-/// weekday within the last week, "Dec 3" within the year, ISO otherwise.
+/// `dd/mm/yyyy, HH:MM` otherwise (Thunderbird's pt-BR list format).
 fn date_friendly_local(ts: Option<i64>) -> String {
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
     let Some(t) = ts else { return String::new() };
     let day = t.div_euclid(86400);
     let today = today_days();
@@ -910,11 +980,7 @@ fn date_friendly_local(ts: Option<i64>) -> String {
     }
     let time = format_hm(t);
     let (y, m, d) = civil_from_days(day);
-    if y == civil_from_days(today).0 {
-        format!("{} {} {time}", MONTHS[(m.clamp(1, 12) - 1) as usize], d)
-    } else {
-        format!("{y:04}-{m:02}-{d:02} {time}")
-    }
+    format!("{d:02}/{m:02}/{y:04}, {time}")
 }
 
 fn truncate(s: &str, n: usize) -> String {
@@ -978,6 +1044,7 @@ fn ellipsize(s: &str, max_em: f32) -> String {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum FieldId {
     Search,
+    AccountFilter,
     ComposeTo,
     ComposeCc,
     ComposeBcc,
@@ -1019,8 +1086,9 @@ enum FieldId {
 }
 
 impl FieldId {
-    const SINGLE_LINE: [FieldId; 31] = [
+    const SINGLE_LINE: [FieldId; 32] = [
         FieldId::Search,
+        FieldId::AccountFilter,
         FieldId::ComposeTo,
         FieldId::ComposeCc,
         FieldId::ComposeBcc,
@@ -1055,7 +1123,8 @@ impl FieldId {
 
     fn placeholder(self) -> &'static str {
         match self {
-            FieldId::Search => "Search this folder",
+            FieldId::Search => "Pesquisar...",
+            FieldId::AccountFilter => "Filtrar contas…",
             FieldId::ComposeTo => "name@example.com, …",
             FieldId::ComposeBody => "Write your message…",
             FieldId::AddrSearch => "Search contacts",
@@ -1154,64 +1223,119 @@ fn install_brand_theme(cx: &mut App) {
         col.button_primary_foreground = Some("#ffffff".into());
         std::rc::Rc::new(c)
     }
-    /// Soft daylight palette: warm paper surfaces and low-glare ink instead
-    /// of pure white/black, with a muted blue accent.
-    fn soft_daylight(cfg: &std::rc::Rc<ThemeConfig>) -> std::rc::Rc<ThemeConfig> {
+    /// Mozilla Thunderbird light palette: neutral chrome, white surfaces,
+    /// hairline cool-grey borders and a vivid blue accent.
+    fn mozilla_light(cfg: &std::rc::Rc<ThemeConfig>) -> std::rc::Rc<ThemeConfig> {
         let mut c = (**cfg).clone();
         let col = &mut c.colors;
         let set = |slot: &mut Option<SharedString>, value: &str| *slot = Some(value.into());
-        set(&mut col.background, "#f5f2ec");
-        set(&mut col.foreground, "#33302b");
-        set(&mut col.muted_foreground, "#756f65");
-        set(&mut col.border, "#dcd6cb");
-        set(&mut col.muted, "#e8e4db");
-        set(&mut col.secondary, "#e5e0d6");
-        set(&mut col.secondary_hover, "#dcd6ca");
-        set(&mut col.secondary_active, "#d3ccbf");
-        set(&mut col.secondary_foreground, "#3d3933");
-        set(&mut col.sidebar, "#eae6de");
-        set(&mut col.sidebar_foreground, "#33302b");
-        set(&mut col.sidebar_border, "#d8d2c7");
-        set(&mut col.sidebar_accent, "#e0dbd1");
-        set(&mut col.sidebar_accent_foreground, "#33302b");
-        set(&mut col.list, "#f8f6f1");
-        set(&mut col.list_hover, "#ece8df");
-        set(&mut col.list_even, "#f4f1eb");
-        set(&mut col.list_head, "#efebe3");
-        set(&mut col.list_active, "#dfe8f2");
-        set(&mut col.list_active_border, "#a9c1d8");
-        set(&mut col.popover, "#fbf9f5");
-        set(&mut col.popover_foreground, "#33302b");
-        set(&mut col.input, "#d3cdc2");
-        set(&mut col.title_bar, "#efebe3");
-        set(&mut col.title_bar_border, "#ddd7cc");
-        set(&mut col.status_bar, "#efebe3");
-        set(&mut col.status_bar_border, "#ddd7cc");
-        set(&mut col.tab_bar, "#efebe3");
-        set(&mut col.tab_bar_segmented, "#e7e2d9");
-        set(&mut col.tab, "#f5f2ec");
-        set(&mut col.tab_active, "#fbf9f5");
-        set(&mut col.tab_active_foreground, "#33302b");
-        set(&mut col.tab_foreground, "#5b554d");
-        set(&mut col.button, "#faf8f4");
-        set(&mut col.button_hover, "#efebe3");
-        set(&mut col.button_active, "#e6e1d7");
-        set(&mut col.button_foreground, "#3a3630");
-        set(&mut col.link, "#3f6f9b");
-        set(&mut col.link_hover, "#345f87");
-        set(&mut col.link_active, "#2b5175");
-        set(&mut col.ring, "#8fb0cd");
-        set(&mut col.selection, "#c7d9ea80");
-        set(&mut col.switch, "#cfc8bc");
-        set(&mut col.scrollbar_thumb, "#b9b2a6cc");
-        set(&mut col.scrollbar_thumb_hover, "#a9a296");
-        c.name = "Bya Soft Daylight".into();
+        set(&mut col.background, "#ffffff");
+        set(&mut col.foreground, "#15141a");
+        set(&mut col.muted_foreground, "#5b5b66");
+        set(&mut col.border, "#d3d3da");
+        set(&mut col.muted, "#f4f4f7");
+        set(&mut col.secondary, "#f0f0f3");
+        set(&mut col.secondary_hover, "#e7e7ed");
+        set(&mut col.secondary_active, "#dedee6");
+        set(&mut col.secondary_foreground, "#1c1c24");
+        set(&mut col.sidebar, "#fbfbfd");
+        set(&mut col.sidebar_foreground, "#15141a");
+        set(&mut col.sidebar_border, "#d3d3da");
+        set(&mut col.sidebar_accent, "#cfe0f7");
+        set(&mut col.sidebar_accent_foreground, "#15141a");
+        set(&mut col.list, "#ffffff");
+        set(&mut col.list_hover, "#e9e9ef");
+        set(&mut col.list_even, "#ffffff");
+        set(&mut col.list_head, "#fbfbfd");
+        set(&mut col.list_active, "#cfe0f7");
+        set(&mut col.list_active_border, "#b6cff1");
+        set(&mut col.popover, "#ffffff");
+        set(&mut col.popover_foreground, "#15141a");
+        set(&mut col.input, "#c9c9d3");
+        set(&mut col.title_bar, "#eeeef2");
+        set(&mut col.title_bar_border, "#d3d3da");
+        set(&mut col.status_bar, "#f7f7fa");
+        set(&mut col.status_bar_border, "#d3d3da");
+        set(&mut col.tab_bar, "#eeeef2");
+        set(&mut col.tab_bar_segmented, "#e4e4ea");
+        set(&mut col.tab, "#f4f4f7");
+        set(&mut col.tab_active, "#ffffff");
+        set(&mut col.tab_active_foreground, "#15141a");
+        set(&mut col.tab_foreground, "#5b5b66");
+        set(&mut col.button, "#f1f1f5");
+        set(&mut col.button_hover, "#e7e7ed");
+        set(&mut col.button_active, "#dedee6");
+        set(&mut col.button_foreground, "#1c1c24");
+        set(&mut col.link, "#0b6be6");
+        set(&mut col.link_hover, "#095bc4");
+        set(&mut col.link_active, "#084fa8");
+        set(&mut col.ring, "#4b93f0");
+        set(&mut col.selection, "#0b6be633");
+        set(&mut col.switch, "#c6c6cf");
+        set(&mut col.scrollbar_thumb, "#b9b9c3cc");
+        set(&mut col.scrollbar_thumb_hover, "#9d9daa");
+        c.name = "Bya Mozilla Light".into();
+        std::rc::Rc::new(c)
+    }
+    /// Neutral dark counterpart so the Mozilla light redesign does not break
+    /// users who prefer a dark window appearance.
+    fn mozilla_dark(cfg: &std::rc::Rc<ThemeConfig>) -> std::rc::Rc<ThemeConfig> {
+        let mut c = (**cfg).clone();
+        let col = &mut c.colors;
+        let set = |slot: &mut Option<SharedString>, value: &str| *slot = Some(value.into());
+        set(&mut col.background, "#1b1b20");
+        set(&mut col.foreground, "#f2f2f5");
+        set(&mut col.muted_foreground, "#b4b4c0");
+        set(&mut col.border, "#3a3a44");
+        set(&mut col.muted, "#26262d");
+        set(&mut col.secondary, "#2b2b33");
+        set(&mut col.secondary_hover, "#34343d");
+        set(&mut col.secondary_active, "#3f3f49");
+        set(&mut col.secondary_foreground, "#ececf1");
+        set(&mut col.sidebar, "#202026");
+        set(&mut col.sidebar_foreground, "#f2f2f5");
+        set(&mut col.sidebar_border, "#35353e");
+        set(&mut col.sidebar_accent, "#1d3557");
+        set(&mut col.sidebar_accent_foreground, "#f4f8ff");
+        set(&mut col.list, "#1b1b20");
+        set(&mut col.list_hover, "#292932");
+        set(&mut col.list_even, "#1b1b20");
+        set(&mut col.list_head, "#202026");
+        set(&mut col.list_active, "#1d3d68");
+        set(&mut col.list_active_border, "#2f6fc4");
+        set(&mut col.popover, "#23232a");
+        set(&mut col.popover_foreground, "#f2f2f5");
+        set(&mut col.input, "#444450");
+        set(&mut col.title_bar, "#23232a");
+        set(&mut col.title_bar_border, "#35353e");
+        set(&mut col.status_bar, "#202026");
+        set(&mut col.status_bar_border, "#35353e");
+        set(&mut col.tab_bar, "#23232a");
+        set(&mut col.tab_bar_segmented, "#2b2b33");
+        set(&mut col.tab, "#26262d");
+        set(&mut col.tab_active, "#2b2b33");
+        set(&mut col.tab_active_foreground, "#ffffff");
+        set(&mut col.tab_foreground, "#b4b4c0");
+        set(&mut col.button, "#2b2b33");
+        set(&mut col.button_hover, "#35353f");
+        set(&mut col.button_active, "#40404b");
+        set(&mut col.button_foreground, "#ececf1");
+        set(&mut col.link, "#5aa2ff");
+        set(&mut col.link_hover, "#79b4ff");
+        set(&mut col.link_active, "#4b8fe6");
+        set(&mut col.ring, "#3a7bd5");
+        set(&mut col.selection, "#3a7bd566");
+        set(&mut col.switch, "#4a4a56");
+        set(&mut col.scrollbar_thumb, "#555562cc");
+        set(&mut col.scrollbar_thumb_hover, "#6a6a78");
+        c.name = "Bya Mozilla Dark".into();
         std::rc::Rc::new(c)
     }
     Theme::update(cx, |theme| {
-        let light = soft_daylight(&theme.light_theme);
-        theme.light_theme = brand(&light, "#4f7ea8", "#44719a", "#3a648b");
-        theme.dark_theme = brand(&theme.dark_theme, "#2f80ff", "#4a91ff", "#1f6fe8");
+        let light = mozilla_light(&theme.light_theme);
+        let dark = mozilla_dark(&theme.dark_theme);
+        theme.light_theme = brand(&light, "#0b6be6", "#095bc4", "#084fa8");
+        theme.dark_theme = brand(&dark, "#3a8dff", "#58a0ff", "#2b7ae6");
     });
 }
 
@@ -1236,11 +1360,26 @@ struct GuiSettings {
     confirm_delete: bool,
     /// Sync all accounts once when the app starts.
     auto_sync_on_startup: bool,
-    /// Background sync: check every account for new messages every
-    /// N minutes (Thunderbird's per-account biff interval, applied to
-    /// all accounts); 0 = off. New mail raises a desktop notification.
+    /// Background sync: default interval in minutes for accounts without
+    /// a custom per-account override; 0 = off.
     #[serde(default)]
     sync_interval_minutes: u32,
+    /// Account scopes kept collapsed in the sidebar across restarts.
+    #[serde(default)]
+    collapsed_accounts: Vec<String>,
+    /// Optional per-account sync interval overrides in minutes keyed by
+    /// account id; accounts absent from this map use `sync_interval_minutes`.
+    #[serde(default)]
+    account_sync_intervals: std::collections::BTreeMap<String, u32>,
+    /// Show desktop notifications when a background sync finds new mail.
+    #[serde(default = "default_true")]
+    desktop_notifications_enabled: bool,
+    /// Automatically fetch remote images in HTML mail (default: always load).
+    #[serde(default = "default_true")]
+    auto_load_remote_images: bool,
+    /// Delay in seconds before marking an opened message as read (0 = immediate).
+    #[serde(default)]
+    mark_read_delay_secs: u32,
     /// Expand the HTML-source block in the reading pane by default.
     show_html_default: bool,
     /// Reading pane body view: false = render the HTML part when present
@@ -1289,11 +1428,11 @@ struct GuiSettings {
 }
 
 fn default_sender_col_w() -> f32 {
-    230.0
+    330.0
 }
 
 fn default_date_col_w() -> f32 {
-    136.0
+    132.0
 }
 
 fn default_sort_desc() -> bool {
@@ -1306,6 +1445,16 @@ fn default_sidebar_w() -> f32 {
 
 fn default_list_h() -> f32 {
     LIST_PANE_H
+}
+
+/// Active tab inside the Settings overlay.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+enum SettingsTab {
+    #[default]
+    General,
+    Sync,
+    Privacy,
+    FiltersTags,
 }
 
 /// Top-level section shown in the main window (picked in the nav rail).
@@ -1321,8 +1470,13 @@ impl Default for GuiSettings {
         Self {
             mark_read_on_open: true,
             confirm_delete: true,
-            auto_sync_on_startup: false,
-            sync_interval_minutes: 0,
+            auto_sync_on_startup: true,
+            sync_interval_minutes: 5,
+            collapsed_accounts: Vec::new(),
+            account_sync_intervals: std::collections::BTreeMap::new(),
+            desktop_notifications_enabled: true,
+            auto_load_remote_images: true,
+            mark_read_delay_secs: 0,
             show_html_default: false,
             body_as_plain_text: false,
             junk_filter_enabled: true,
@@ -1334,8 +1488,8 @@ impl Default for GuiSettings {
             threaded: true,
             sidebar_w: FOLDER_PANE_W,
             list_h: LIST_PANE_H,
-            col_sender_w: 230.0,
-            col_date_w: 136.0,
+            col_sender_w: 330.0,
+            col_date_w: 132.0,
             sort_col: SortCol::Date,
             sort_desc: true,
         }
@@ -1344,6 +1498,18 @@ impl Default for GuiSettings {
 
 fn default_junk_enabled() -> bool {
     true
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn fmt_sync_interval(minutes: u32) -> String {
+    if minutes == 0 {
+        "Off".to_string()
+    } else {
+        format!("{} min", minutes)
+    }
 }
 
 impl GuiSettings {
@@ -1369,7 +1535,22 @@ impl GuiSettings {
 struct PendingResult {
     text: String,
     new_mail: Vec<(String, usize)>,
+    /// Newly arrived unread message IDs per scoped local folder.
+    new_unread: Vec<(String, Vec<String>)>,
+    /// Non-fatal per-account sync errors `(account_id, message)`.
+    sync_errors: Vec<(String, String)>,
+    /// Account IDs covered by a sync run (used to clear stale errors).
+    synced_accounts: Vec<String>,
     notify: bool,
+}
+
+/// Live connection state of one account in Settings › Accounts.
+#[derive(Clone, Debug)]
+enum AccountHealthState {
+    /// A background check is connecting to the account's servers.
+    Checking,
+    /// Last completed check: incoming and outgoing results.
+    Done(bya_app::health::AccountHealth),
 }
 /// Cached reading-pane rendering for one message: the body as display
 /// HTML for the rich text view (sanitized HTML, or plain text converted),
@@ -1484,13 +1665,71 @@ type LoadedMessage = (String, String, Result<Message, String>);
 enum ResizeDrag {
     Sidebar { start_x: f32, start_w: f32 },
     List { start_y: f32, start_h: f32 },
-    Column { which: ColResize, start_x: f32, start_w: f32 },
+    Column {
+        which: ColResize,
+        start_x: f32,
+        start_w: f32,
+        aux_w: f32,
+    },
 }
 
 #[derive(Clone, Copy)]
 enum ColResize {
     Sender,
     Date,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DomainFilter {
+    Gmail,
+    FourInMaster,
+    EmissorGratis,
+    BusinessClinic,
+    Bya,
+}
+
+impl DomainFilter {
+    const ALL: [DomainFilter; 5] = [
+        DomainFilter::Gmail,
+        DomainFilter::FourInMaster,
+        DomainFilter::EmissorGratis,
+        DomainFilter::BusinessClinic,
+        DomainFilter::Bya,
+    ];
+
+    fn id(self) -> &'static str {
+        match self {
+            DomainFilter::Gmail => "df-gmail",
+            DomainFilter::FourInMaster => "df-4inmaster",
+            DomainFilter::EmissorGratis => "df-emissor",
+            DomainFilter::BusinessClinic => "df-businessclinic",
+            DomainFilter::Bya => "df-bya",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            DomainFilter::Gmail => "Gmail",
+            DomainFilter::FourInMaster => "4inmaster",
+            DomainFilter::EmissorGratis => "Emissor Grátis",
+            DomainFilter::BusinessClinic => "Business Clinic",
+            DomainFilter::Bya => "Bya",
+        }
+    }
+
+    fn matches_email(self, email: &str) -> bool {
+        let Some((_, domain)) = email.trim().rsplit_once('@') else {
+            return false;
+        };
+        let d = domain.to_ascii_lowercase();
+        match self {
+            DomainFilter::Gmail => d == "gmail.com",
+            DomainFilter::FourInMaster => d == "4inmaster.com" || d == "4inmaster.com.br",
+            DomainFilter::EmissorGratis => d == "emissor.gratis",
+            DomainFilter::BusinessClinic => d == "businessclinic.com.br",
+            DomainFilter::Bya => d == "bya.ia.br",
+        }
+    }
 }
 
 struct ByaMailApp {
@@ -1502,8 +1741,17 @@ struct ByaMailApp {
     selected_folder: String,
     /// Account scopes whose folder groups are collapsed in the sidebar.
     collapsed_accounts: HashSet<String>,
+    /// Session-scoped newly arrived unread message IDs per local folder
+    /// (Thunderbird `.new-messages`: blue highlight + dot until visited).
+    new_unread: HashMap<String, HashSet<String>>,
+    /// Folder with new mail currently being viewed; cleared when leaving it.
+    viewed_new_folder: Option<String>,
+    /// Last sync error per account id (shown as a warning icon in sidebar).
+    sync_errors: HashMap<String, String>,
     /// Live sidebar width and list height, changed by dragging the dividers.
     sidebar_w: f32,
+    /// Whether the folder pane is hidden with the rail's collapse button.
+    folder_collapsed: bool,
     list_h: f32,
     col_sender_w: f32,
     col_date_w: f32,
@@ -1520,6 +1768,9 @@ struct ByaMailApp {
     selected_id: Option<String>,
     message: Option<Message>,
     search: String,
+    /// Text filter for the Accounts sidebar (matches name, email, protocol).
+    account_filter: String,
+    domain_filter: Option<DomainFilter>,
     status: String,
     compose: Option<ComposeState>,
     show_accounts: bool,
@@ -1529,6 +1780,12 @@ struct ByaMailApp {
     /// A browser sign-in started from Settings › Accounts is running.
     account_signin_active: bool,
     account_signin_provider: OAuthProvider,
+    /// Live incoming/outgoing connection checks for Settings › Accounts,
+    /// keyed by account id; filled asynchronously by
+    /// [`Self::check_accounts_health`].
+    account_health: HashMap<String, AccountHealthState>,
+    health_tx: std::sync::mpsc::Sender<(String, bya_app::health::AccountHealth)>,
+    health_rx: Receiver<(String, bya_app::health::AccountHealth)>,
     show_addrbook: bool,
     /// Message Filters dialog (list, or the editor when `filter_editing`).
     show_filters: bool,
@@ -1539,6 +1796,7 @@ struct ByaMailApp {
     filter_notice: String,
     show_about: bool,
     show_settings: bool,
+    settings_tab: SettingsTab,
     confirm_delete: bool,
     auto_sync_done: bool,
     /// ThemeMode currently applied by the renderer; None forces re-apply.
@@ -1576,6 +1834,9 @@ struct ByaMailApp {
     /// Generation of the background-sync timer loop; each restart
     /// bumps it and the previous loop exits on its next tick.
     sync_timer_gen: u64,
+    /// Generation and pending target for delayed mark-as-read on open.
+    mark_read_gen: u64,
+    pending_mark_read: Option<(String, String)>,
     /// Wrapped reading-pane paragraphs for the open message, rebuilt
     /// only when the message or pane width changes (not per frame).
     reading_cache: Option<ReadingCache>,
@@ -1587,7 +1848,10 @@ struct ByaMailApp {
     /// Debounced-search generation + background result channel.
     search_gen: u64,
     search_rx: Option<Receiver<(u64, Vec<MessageMeta>)>>,
-    idle_rx: Option<Receiver<()>>,
+    idle_rx: Option<Receiver<String>>,
+    idle_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// Account IDs pushed by IMAP IDLE while another sync was active.
+    pending_idle_accounts: Vec<String>,
     /// Deferred startup load channel (see `start_startup_load`).
     startup_rx: Option<Receiver<StartupData>>,
     /// Background Thunderbird local-mail import channel (first run).
@@ -1675,6 +1939,7 @@ impl ByaMailApp {
             .unwrap_or_else(|| "calendar".into());
         let cal_form = CalForm::new_for_day(cal_selected_day);
         let tag_defs = TagSet::load(&profile_dir);
+        let (health_tx, health_rx) = channel();
         let mut app = ByaMailApp {
             profile_dir,
             store,
@@ -1682,8 +1947,12 @@ impl ByaMailApp {
             address_book,
             folders: Vec::new(),
             selected_folder: initial_folder,
-            collapsed_accounts: HashSet::new(),
+            collapsed_accounts: settings.collapsed_accounts.iter().cloned().collect(),
+            new_unread: HashMap::new(),
+            viewed_new_folder: None,
+            sync_errors: HashMap::new(),
             sidebar_w: settings.sidebar_w,
+            folder_collapsed: false,
             list_h: settings.list_h,
             col_sender_w: settings.col_sender_w,
             col_date_w: settings.col_date_w,
@@ -1696,6 +1965,8 @@ impl ByaMailApp {
             selected_id: None,
             message: None,
             search: String::new(),
+            account_filter: String::new(),
+            domain_filter: None,
             status: "Loading…".to_string(),
             compose: None,
             show_accounts: false,
@@ -1707,6 +1978,7 @@ impl ByaMailApp {
             filter_notice: String::new(),
             show_about: false,
             show_settings: false,
+            settings_tab: SettingsTab::General,
             view: settings.view,
             show_event_editor: false,
             calendars,
@@ -1727,18 +1999,25 @@ impl ByaMailApp {
             confirm_remove_account: None,
             account_signin_active: false,
             account_signin_provider: OAuthProvider::Google,
+            account_health: HashMap::new(),
+            health_tx,
+            health_rx,
             addr_search: String::new(),
             contact_name: String::new(),
             contact_email: String::new(),
             contact_phone: String::new(),
             pending: None,
             idle_rx: None,
+            idle_stop: None,
+            pending_idle_accounts: Vec::new(),
             pending_label: String::new(),
             pending_quiet: false,
             push_requested: false,
             push_gen: 0,
             push_after_pending: false,
             sync_timer_gen: 0,
+            mark_read_gen: 0,
+            pending_mark_read: None,
             reading_cache: None,
             pending_mailto: Default::default(),
             remote: None,
@@ -1818,9 +2097,12 @@ impl ByaMailApp {
             return;
         }
         let (tx, rx) = channel();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_bg = stop.clone();
         let dir = self.profile_dir.clone();
         let profile = self.profile.clone();
-        thread::spawn(move || bya_app::sync::watch_imap(&dir, &profile, tx));
+        thread::spawn(move || bya_app::sync::watch_imap(&dir, &profile, tx, stop_bg));
+        self.idle_stop = Some(stop);
         self.idle_rx = Some(rx);
     }
 
@@ -1836,32 +2118,89 @@ impl ByaMailApp {
         self.start_idle_watcher();
     }
 
-    /// (Re)start the background-sync timer for the current interval
-    /// (Thunderbird's biff: check every account every N minutes).
-    /// Each start bumps `sync_timer_gen`; a previous loop exits on its
-    /// next tick when it sees a stale generation.
+    /// Effective sync interval in minutes for `account_id`: custom override
+    /// if set, otherwise the global default `sync_interval_minutes`.
+    fn effective_sync_interval(&self, account_id: &str) -> u32 {
+        self.settings
+            .account_sync_intervals
+            .get(account_id)
+            .copied()
+            .unwrap_or(self.settings.sync_interval_minutes)
+    }
+
+    /// Background sync scheduler supporting a global default interval plus
+    /// optional per-account overrides. Each restart bumps `sync_timer_gen`
+    /// so any previous loop exits cleanly.
     fn restart_sync_timer(&mut self, cx: &mut Context<Self>) {
         self.sync_timer_gen += 1;
         let gen = self.sync_timer_gen;
-        let minutes = self.settings.sync_interval_minutes;
-        if minutes == 0 {
+        let has_enabled = self
+            .profile
+            .accounts
+            .iter()
+            .any(|a| self.effective_sync_interval(&a.id) > 0);
+        if !has_enabled {
             return;
         }
+        let now = std::time::Instant::now();
+        let mut due: HashMap<String, std::time::Instant> = self
+            .profile
+            .accounts
+            .iter()
+            .filter_map(|a| {
+                let m = self.effective_sync_interval(&a.id);
+                (m > 0).then(|| (a.id.clone(), now + Duration::from_secs(u64::from(m) * 60)))
+            })
+            .collect();
         cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor()
-                    .timer(Duration::from_secs(u64::from(minutes) * 60))
-                    .await;
+                let now = std::time::Instant::now();
+                let next_wait = due
+                    .values()
+                    .map(|t| t.saturating_duration_since(now))
+                    .min()
+                    .map(|d| d.max(Duration::from_secs(5)));
+                let Some(wait) = next_wait else {
+                    break;
+                };
+                cx.background_executor().timer(wait).await;
                 let alive = this
                     .update(cx, |app, cx| {
                         if app.sync_timer_gen != gen {
                             return false;
                         }
-                        // A sync already running covers this tick.
-                        if app.pending.is_none() && !app.profile.accounts.is_empty() {
-                            app.start_sync(cx, true);
+                        let now = std::time::Instant::now();
+                        let mut due_ids: Vec<String> = Vec::new();
+                        let mut next_due: HashMap<String, std::time::Instant> = HashMap::new();
+                        for acct in &app.profile.accounts {
+                            let m = app.effective_sync_interval(&acct.id);
+                            if m == 0 {
+                                continue;
+                            }
+                            let interval = Duration::from_secs(u64::from(m) * 60);
+                            let t = due.get(&acct.id).copied().unwrap_or(now + interval);
+                            if t <= now {
+                                due_ids.push(acct.id.clone());
+                                next_due.insert(acct.id.clone(), now + interval);
+                            } else {
+                                next_due.insert(acct.id.clone(), t);
+                            }
                         }
-                        true
+                        if due_ids.is_empty() {
+                            due = next_due;
+                            return !due.is_empty();
+                        }
+                        if app.pending.is_none() {
+                            due = next_due;
+                            app.start_sync_accounts(cx, true, Some(due_ids));
+                        } else {
+                            // Keep overdue accounts queued until the active sync finishes.
+                            for id in due_ids {
+                                next_due.insert(id, now + Duration::from_secs(5));
+                            }
+                            due = next_due;
+                        }
+                        !due.is_empty()
                     })
                     .unwrap_or(false);
                 if !alive {
@@ -1874,6 +2213,35 @@ impl ByaMailApp {
 
     fn set_sync_interval(&mut self, minutes: u32, cx: &mut Context<Self>) {
         self.settings.sync_interval_minutes = minutes;
+        self.save_settings();
+        self.restart_sync_timer(cx);
+    }
+
+    fn apply_sync_interval_to_all(&mut self, cx: &mut Context<Self>) {
+        let minutes = self.settings.sync_interval_minutes;
+        self.settings.account_sync_intervals.clear();
+        self.save_settings();
+        self.restart_sync_timer(cx);
+        self.set_status(format!(
+            "Sync interval set to {} for all accounts",
+            fmt_sync_interval(minutes)
+        ));
+    }
+
+    fn set_account_sync_interval(
+        &mut self,
+        account_id: String,
+        minutes: Option<u32>,
+        cx: &mut Context<Self>,
+    ) {
+        match minutes {
+            Some(m) => {
+                self.settings.account_sync_intervals.insert(account_id, m);
+            }
+            None => {
+                self.settings.account_sync_intervals.remove(&account_id);
+            }
+        }
         self.save_settings();
         self.restart_sync_timer(cx);
     }
@@ -2000,7 +2368,56 @@ impl ByaMailApp {
         self.start_poll(cx);
     }
 
+    fn folder_new_count(&self, folder: &str) -> usize {
+        self.new_unread.get(folder).map_or(0, HashSet::len)
+    }
+
+    fn account_new_count(&self, scope: &str) -> usize {
+        self.new_unread
+            .iter()
+            .filter(|(f, _)| account_scope_of(f) == Some(scope))
+            .map(|(_, ids)| ids.len())
+            .sum()
+    }
+
+    fn is_message_new(&self, folder: &str, id: &str) -> bool {
+        self.new_unread
+            .get(folder)
+            .is_some_and(|ids| ids.contains(id))
+    }
+
+    fn clear_new_message(&mut self, folder: &str, id: &str) {
+        let mut empty = false;
+        if let Some(ids) = self.new_unread.get_mut(folder) {
+            ids.remove(id);
+            empty = ids.is_empty();
+        }
+        if empty {
+            self.new_unread.remove(folder);
+            if self.viewed_new_folder.as_deref() == Some(folder) {
+                self.viewed_new_folder = None;
+            }
+        }
+    }
+
+    fn save_collapsed_accounts(&mut self) {
+        let mut list: Vec<String> = self.collapsed_accounts.iter().cloned().collect();
+        list.sort();
+        self.settings.collapsed_accounts = list;
+        self.save_settings();
+    }
+
     fn select_folder(&mut self, name: &str) {
+        if let Some(prev) = self.viewed_new_folder.take() {
+            if prev != name {
+                self.new_unread.remove(&prev);
+            }
+        }
+        if self.new_unread.contains_key(name) {
+            self.viewed_new_folder = Some(name.to_string());
+        }
+        self.mark_read_gen += 1;
+        self.pending_mark_read = None;
         self.selected_folder = name.to_string();
         self.selected_id = None;
         self.message = None;
@@ -2026,6 +2443,7 @@ impl ByaMailApp {
                         if let Some(info) = self.folders.iter_mut().find(|f| f.name == folder) {
                             info.unread = info.unread.saturating_sub(1);
                         }
+                        self.clear_new_message(&folder, &id);
                     }
                     for meta in self.metas.iter_mut() {
                         if meta.id == id {
@@ -2052,9 +2470,81 @@ impl ByaMailApp {
     }
 
     fn select_message(&mut self, id: &str) {
+        self.mark_read_gen += 1;
+        self.pending_mark_read = None;
         self.selected_id = Some(id.to_string());
         self.reveal_selected();
-        self.load_selected(self.settings.mark_read_on_open);
+        let delay = self.settings.mark_read_delay_secs;
+        if self.settings.mark_read_on_open && delay == 0 {
+            self.load_selected(true);
+        } else {
+            self.load_selected(false);
+            if self.settings.mark_read_on_open
+                && self.message.as_ref().is_some_and(|m| m.flags.is_unread())
+            {
+                self.pending_mark_read = Some((self.selected_folder.clone(), id.to_string()));
+            }
+        }
+    }
+
+    fn mark_message_read(&mut self, folder: &str, id: &str) -> bool {
+        let unread = self
+            .message
+            .as_ref()
+            .is_some_and(|m| m.folder == folder && m.id == id && m.flags.is_unread());
+        if !unread {
+            return false;
+        }
+        if self.store.toggle_flags(folder, id, Flags::SEEN).is_err() {
+            return false;
+        }
+        if let Some(m) = self
+            .message
+            .as_mut()
+            .filter(|m| m.folder == folder && m.id == id)
+        {
+            m.flags.insert(Flags::SEEN);
+        }
+        self.push_requested = true;
+        if let Some(info) = self.folders.iter_mut().find(|f| f.name == folder) {
+            info.unread = info.unread.saturating_sub(1);
+        }
+        self.clear_new_message(folder, id);
+        for meta in self.metas.iter_mut() {
+            if meta.id == id {
+                meta.flags.insert(Flags::SEEN);
+            }
+        }
+        true
+    }
+
+    fn schedule_mark_read(&mut self, folder: String, id: String, cx: &mut Context<Self>) {
+        let delay = self.settings.mark_read_delay_secs;
+        if !self.settings.mark_read_on_open {
+            return;
+        }
+        if delay == 0 {
+            self.mark_message_read(&folder, &id);
+            return;
+        }
+        let gen = self.mark_read_gen;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_secs(u64::from(delay)))
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.mark_read_gen != gen || !app.settings.mark_read_on_open {
+                    return;
+                }
+                if app.selected_folder == folder
+                    && app.selected_id.as_deref() == Some(id.as_str())
+                    && app.mark_message_read(&folder, &id)
+                {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// Select a row for a context-menu action without marking it read
@@ -2379,11 +2869,11 @@ impl ByaMailApp {
 
     /// Label for a folder in menus that span accounts.
     fn folder_display_name(&self, folder: &str) -> String {
-        let rel = unscoped_folder(folder);
+        let rel = folder_ui_name(folder);
         if account_scope_of(folder).is_some() {
             format!("{} / {}", self.account_label_for_folder(folder), rel)
         } else {
-            rel.to_string()
+            rel
         }
     }
 
@@ -2414,52 +2904,99 @@ impl ByaMailApp {
         }
         let urls: Vec<String> = cache.remote_urls.as_ref().clone();
         let (folder, id) = (msg.folder.clone(), msg.id.clone());
+        let (cached, misses) = remote_images::split_memory_cached(&urls);
+        let all_cached = misses.is_empty();
         self.remote = Some(RemoteImagesState {
             folder: folder.clone(),
             id: id.clone(),
             total: urls.len(),
-            loading: true,
-            images: Default::default(),
+            loading: !all_cached,
+            images: cached,
             failed: 0,
         });
+        if !self.remote.as_ref().is_none_or(|r| r.images.is_empty()) {
+            self.reading_cache = None;
+            cx.notify();
+        }
+        if all_cached {
+            return;
+        }
+        let disk_dir = remote_images::cache_dir(&self.profile_dir);
         let (tx, rx) = channel();
         thread::spawn(move || {
-            let _ = tx.send(remote_images::fetch_all(urls));
+            remote_images::fetch_streaming(misses, Some(disk_dir), tx);
         });
         cx.spawn(async move |this, cx| loop {
             cx.background_executor()
-                .timer(Duration::from_millis(150))
+                .timer(Duration::from_millis(50))
                 .await;
             let done = this
                 .update(cx, |app, cx| {
-                    let result = match rx.try_recv() {
-                        Ok(r) => Some(r),
-                        Err(std::sync::mpsc::TryRecvError::Empty) => return false,
-                        Err(std::sync::mpsc::TryRecvError::Disconnected) => None,
-                    };
-                    if let Some(state) = app
-                        .remote
-                        .as_mut()
-                        .filter(|r| r.folder == folder && r.id == id)
-                    {
-                        state.loading = false;
-                        match result {
-                            Some(r) => {
-                                state.failed = r.failed;
-                                state.images = r.images;
+                    let mut got_image = false;
+                    let mut got_fail = false;
+                    let mut finished = false;
+                    loop {
+                        match rx.try_recv() {
+                            Ok(remote_images::FetchEvent::Loaded { url, ctype, data }) => {
+                                if let Some(state) = app
+                                    .remote
+                                    .as_mut()
+                                    .filter(|r| r.folder == folder && r.id == id)
+                                {
+                                    state.images.insert(url, (ctype, data));
+                                    got_image = true;
+                                }
                             }
-                            None => state.failed = state.total,
+                            Ok(remote_images::FetchEvent::Failed) => {
+                                if let Some(state) = app
+                                    .remote
+                                    .as_mut()
+                                    .filter(|r| r.folder == folder && r.id == id)
+                                {
+                                    state.failed += 1;
+                                    got_fail = true;
+                                }
+                            }
+                            Ok(remote_images::FetchEvent::Done) => {
+                                finished = true;
+                                break;
+                            }
+                            Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                                finished = true;
+                                break;
+                            }
                         }
-                        if app
-                            .reading_cache
-                            .as_ref()
-                            .is_some_and(|c| c.folder == folder && c.id == id)
+                    }
+                    if finished {
+                        if let Some(state) = app
+                            .remote
+                            .as_mut()
+                            .filter(|r| r.folder == folder && r.id == id)
+                        {
+                            let settled = state.images.len() + state.failed;
+                            if settled < state.total {
+                                state.failed += state.total - settled;
+                            }
+                            state.loading = false;
+                        }
+                    }
+                    let still_same = app
+                        .remote
+                        .as_ref()
+                        .is_some_and(|r| r.folder == folder && r.id == id);
+                    if still_same && (got_image || got_fail || finished) {
+                        if got_image
+                            && app
+                                .reading_cache
+                                .as_ref()
+                                .is_some_and(|c| c.folder == folder && c.id == id)
                         {
                             app.reading_cache = None;
                         }
                         cx.notify();
                     }
-                    true
+                    finished || !still_same
                 })
                 .unwrap_or(true);
             if done {
@@ -2467,6 +3004,29 @@ impl ByaMailApp {
             }
         })
         .detach();
+    }
+
+    /// Automatically kick off remote image downloads when configured to
+    /// always load, at most once per opened message.
+    fn maybe_auto_load_remote_images(&mut self, cx: &mut Context<Self>) {
+        if !self.settings.auto_load_remote_images {
+            return;
+        }
+        let should_load = match (self.message.as_ref(), self.reading_cache.as_ref()) {
+            (Some(msg), Some(cache)) => {
+                cache.folder == msg.folder
+                    && cache.id == msg.id
+                    && !cache.remote_urls.is_empty()
+                    && !self
+                        .remote
+                        .as_ref()
+                        .is_some_and(|r| r.folder == msg.folder && r.id == msg.id)
+            }
+            _ => false,
+        };
+        if should_load {
+            self.load_remote_images(cx);
+        }
     }
 
     /// Privacy notice above an HTML body with blocked remote images, with
@@ -2486,20 +3046,25 @@ impl ByaMailApp {
             .as_ref()
             .filter(|r| r.folder == msg.folder && r.id == msg.id);
         let (icon, text, button): (KitIcon, String, Option<bool>) = match state {
+            None if self.settings.auto_load_remote_images => return None,
             None => (
                 KitIcon::ShieldCheck,
                 "Remote images are blocked to protect your privacy.".to_string(),
                 Some(true),
             ),
-            Some(r) if r.loading => (
-                KitIcon::Image,
-                format!(
-                    "Loading {} remote image{}…",
-                    r.total,
-                    if r.total == 1 { "" } else { "s" }
-                ),
-                Some(false),
-            ),
+            Some(r) if r.loading => {
+                let done = r.images.len() + r.failed;
+                let msg = if done > 0 && r.total > 1 {
+                    format!("Loading {done} of {} remote images…", r.total)
+                } else {
+                    format!(
+                        "Loading {} remote image{}…",
+                        r.total,
+                        if r.total == 1 { "" } else { "s" }
+                    )
+                };
+                (KitIcon::Image, msg, Some(false))
+            }
             Some(r) if r.failed > 0 => (
                 KitIcon::ImageOff,
                 format!(
@@ -2589,20 +3154,49 @@ impl ByaMailApp {
     /// Returns true when a pending job (or a background search) finished
     /// this call.
     fn poll_pending(&mut self, cx: &mut Context<Self>) -> bool {
-        // IMAP IDLE push: signal -> run a normal sync (pending guard
-        // inside start_sync; a signal arriving mid-sync is dropped —
-        // the running sync already covers the new mail).
-        let mut idle_hit = false;
+        // Live account health results (Settings › Accounts): one message
+        // per finished account, drained every tick.
+        let mut health_hit = false;
+        while let Ok((id, health)) = self.health_rx.try_recv() {
+            self.account_health
+                .insert(id, AccountHealthState::Done(health));
+            health_hit = true;
+        }
+        // IMAP IDLE push: drain pushed account IDs and sync only those
+        // accounts (queueing them if another sync is currently running).
+        let mut pushed: Vec<String> = Vec::new();
+        let mut disconnected = false;
         if let Some(rx) = &self.idle_rx {
-            match rx.try_recv() {
-                Ok(()) => idle_hit = true,
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.idle_rx = None,
-                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            loop {
+                match rx.try_recv() {
+                    Ok(acct_id) => {
+                        if !pushed.contains(&acct_id) {
+                            pushed.push(acct_id);
+                        }
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                }
             }
         }
-        if idle_hit {
-            self.start_sync(cx, true);
-            return true;
+        if disconnected {
+            self.idle_rx = None;
+            self.idle_stop = None;
+        }
+        if !pushed.is_empty() {
+            if self.pending.is_some() {
+                for id in pushed {
+                    if !self.pending_idle_accounts.contains(&id) {
+                        self.pending_idle_accounts.push(id);
+                    }
+                }
+            } else {
+                self.start_sync_accounts(cx, true, Some(pushed));
+                return true;
+            }
         }
         // Thunderbird local-mail import progress/result (first run).
         let mut tb_event = None;
@@ -2731,7 +3325,7 @@ impl ByaMailApp {
             return true;
         }
         let Some(rx) = &self.pending else {
-            return false;
+            return health_hit;
         };
         match rx.try_recv() {
             Ok(res) => {
@@ -2758,6 +3352,7 @@ impl ByaMailApp {
                     self.profile = Profile::load(&self.profile_dir);
                     self.refresh_folders();
                     self.refresh_messages();
+
                 } else {
                     let err = res
                         .text
@@ -2776,13 +3371,40 @@ impl ByaMailApp {
                         // stored (and filtered) the earlier accounts' mail.
                         self.refresh_folders();
                         self.refresh_messages();
+
+                    }
+                }
+                // Update per-account sync errors for sidebar warning badges.
+                for id in &res.synced_accounts {
+                    self.sync_errors.remove(id);
+                }
+                for (id, err) in res.sync_errors {
+                    self.sync_errors.insert(id, err);
+                }
+                // Record newly arrived unread mail for Thunderbird-style
+                // blue/dot highlights across manual AND background syncs.
+                for (folder, ids) in res.new_unread {
+                    let entry = self.new_unread.entry(folder.clone()).or_default();
+                    for id in ids {
+                        entry.insert(id);
+                    }
+                    if folder == self.selected_folder && !entry.is_empty() {
+                        self.viewed_new_folder = Some(folder);
                     }
                 }
                 // Background sync that found new mail: desktop
                 // notification (Thunderbird's biff notification).
-                if res.notify && !res.new_mail.is_empty() {
+                if res.notify
+                    && self.settings.desktop_notifications_enabled
+                    && !res.new_mail.is_empty()
+                {
                     let (title, body) = new_mail_notification(&res.new_mail);
                     post_new_mail_notification(&title, &body);
+                }
+                // Run any targeted IMAP IDLE pushes queued during this sync.
+                if self.pending.is_none() && !self.pending_idle_accounts.is_empty() {
+                    let queued = std::mem::take(&mut self.pending_idle_accounts);
+                    self.start_sync_accounts(cx, true, Some(queued));
                 }
                 true
             }
@@ -2793,7 +3415,7 @@ impl ByaMailApp {
                 self.pending_label.clear();
                 true
             }
-            Err(std::sync::mpsc::TryRecvError::Empty) => false,
+            Err(std::sync::mpsc::TryRecvError::Empty) => health_hit,
         }
     }
 
@@ -2812,17 +3434,23 @@ impl ByaMailApp {
                         if app.poll_pending(cx) {
                             cx.notify();
                         }
+                        let health_checking = app
+                            .account_health
+                            .values()
+                            .any(|s| matches!(s, AccountHealthState::Checking));
                         let done = app.pending.is_none()
                             && app.search_rx.is_none()
                             && app.startup_rx.is_none()
                             && app.tb_import_rx.is_none()
                             && app.idle_rx.is_none()
-                            && app.message_rx.is_none();
+                            && app.message_rx.is_none()
+                            && !health_checking;
                         let fast = app.pending.is_some()
                             || app.search_rx.is_some()
                             || app.startup_rx.is_some()
                             || app.tb_import_rx.is_some()
-                            || app.message_rx.is_some();
+                            || app.message_rx.is_some()
+                            || health_checking;
                         (done, fast)
                     })
                     .unwrap_or((true, false));
@@ -2843,7 +3471,16 @@ impl ByaMailApp {
     /// new mail when the sync finishes — background syncs (startup,
     /// IDLE push, interval timer) set it; the manual button does not.
     fn start_sync(&mut self, cx: &mut Context<Self>, notify: bool) {
-        self.start_sync_inner(cx, notify, false);
+        self.start_sync_accounts(cx, notify, None);
+    }
+
+    fn start_sync_accounts(
+        &mut self,
+        cx: &mut Context<Self>,
+        notify: bool,
+        account_ids: Option<Vec<String>>,
+    ) {
+        self.start_sync_inner_for(cx, notify, false, account_ids);
     }
 
     /// Push local changes (journaled moves/deletes, flag changes) to
@@ -2873,6 +3510,16 @@ impl ByaMailApp {
     }
 
     fn start_sync_inner(&mut self, cx: &mut Context<Self>, notify: bool, quiet: bool) {
+        self.start_sync_inner_for(cx, notify, quiet, None);
+    }
+
+    fn start_sync_inner_for(
+        &mut self,
+        cx: &mut Context<Self>,
+        notify: bool,
+        quiet: bool,
+        account_ids: Option<Vec<String>>,
+    ) {
         if self.pending.is_some() {
             return;
         }
@@ -2884,35 +3531,117 @@ impl ByaMailApp {
             self.set_status("No accounts yet. Add one to get messages.");
             return;
         }
+        let accounts: Vec<Account> = match account_ids {
+            Some(ids) => self
+                .profile
+                .accounts
+                .iter()
+                .filter(|a| ids.iter().any(|id| id == &a.id))
+                .cloned()
+                .collect(),
+            None => self.profile.accounts.clone(),
+        };
+        if accounts.is_empty() {
+            return;
+        }
         let (tx, rx) = channel::<PendingResult>();
         let dir = self.profile_dir.clone();
-        let profile = self.profile.clone();
         let store = self.store.clone();
         thread::spawn(move || {
             let opts = SyncOptions {
                 calendar: CalendarSync::OAuthAccounts,
                 ..SyncOptions::default()
             };
+            let account_count = accounts.len();
+            let synced_accounts: Vec<String> = accounts.iter().map(|a| a.id.clone()).collect();
+            let display_names: HashMap<String, String> = accounts
+                .iter()
+                .map(|a| {
+                    let label = if !a.name.trim().is_empty() {
+                        a.name.clone()
+                    } else if !a.email.trim().is_empty() {
+                        a.email.clone()
+                    } else {
+                        a.id.clone()
+                    };
+                    (a.id.clone(), label)
+                })
+                .collect();
             let mut parts: Vec<String> = Vec::new();
-            let mut new_mail: Vec<(String, usize)> = Vec::new();
+            let mut new_unread_map: HashMap<String, Vec<String>> = HashMap::new();
+            let mut new_by_account: HashMap<String, usize> = HashMap::new();
+            let mut new_account_order: Vec<String> = Vec::new();
+            let mut sync_errors: Vec<(String, String)> = Vec::new();
             let result = bya_app::sync::sync_accounts(
                 &store,
                 &dir,
-                &profile.accounts,
+                &accounts,
                 &opts,
-                &mut |ev| {
-                    parts.push(ev.to_string());
-                    if let SyncEvent::Mail { account, new, .. } = ev {
-                        if *new > 0 {
-                            new_mail.push((account.clone(), *new));
+                &mut |ev| match ev {
+                    SyncEvent::Mail { .. } | SyncEvent::Calendar { .. } => {
+                        parts.push(ev.to_string());
+                    }
+                    SyncEvent::NewUnread {
+                        account,
+                        folder,
+                        message_ids,
+                    } => {
+                        if !message_ids.is_empty() {
+                            new_unread_map
+                                .entry(folder.clone())
+                                .or_default()
+                                .extend(message_ids.iter().cloned());
+                            if !new_by_account.contains_key(account) {
+                                new_account_order.push(account.clone());
+                            }
+                            *new_by_account.entry(account.clone()).or_insert(0) +=
+                                message_ids.len();
                         }
+                    }
+                    SyncEvent::Error { account, error } => {
+                        sync_errors.push((account.clone(), error.clone()));
                     }
                 },
             );
-            let text = sync_status_text(result.map(|_| ()).map_err(|e| e.to_string()), &parts);
+            let new_mail: Vec<(String, usize)> = new_account_order
+                .into_iter()
+                .filter_map(|id| {
+                    let n = new_by_account.get(&id).copied().unwrap_or(0);
+                    let label = display_names.get(&id).cloned().unwrap_or(id);
+                    (n > 0).then_some((label, n))
+                })
+                .collect();
+            let total_new: usize = new_mail.iter().map(|(_, n)| *n).sum();
+            let new_unread: Vec<(String, Vec<String>)> = new_unread_map.into_iter().collect();
+            let text = if account_count > 3 {
+                let err_count = sync_errors.len();
+                let ok_count = account_count.saturating_sub(err_count);
+                if err_count > 0 {
+                    if total_new > 0 {
+                        format!(
+                            "ERR: {ok_count}/{account_count} synced ({err_count} failed) · {total_new} new"
+                        )
+                    } else {
+                        format!("ERR: {ok_count}/{account_count} synced ({err_count} failed)")
+                    }
+                } else if total_new > 0 {
+                    let acct_n = new_mail.len();
+                    format!(
+                        "OK: {account_count} accounts synced · {total_new} new in {acct_n} account{}",
+                        if acct_n == 1 { "" } else { "s" }
+                    )
+                } else {
+                    format!("OK: {account_count} accounts synced · up to date")
+                }
+            } else {
+                sync_status_text(result.map(|_| ()).map_err(|e| e.to_string()), &parts)
+            };
             let _ = tx.send(PendingResult {
                 text,
                 new_mail,
+                new_unread,
+                sync_errors,
+                synced_accounts,
                 notify,
             });
         });
@@ -3023,6 +3752,9 @@ impl ByaMailApp {
                     let _ = tx.send(PendingResult {
                         text,
                         new_mail: Vec::new(),
+                        new_unread: Vec::new(),
+                        sync_errors: Vec::new(),
+                        synced_accounts: Vec::new(),
                         notify: false,
                     });
                 });
@@ -3138,6 +3870,10 @@ impl ByaMailApp {
         }
         if let Some(m) = self.message.as_mut() {
             m.flags.insert(Flags::SEEN);
+        }
+        self.new_unread.remove(&folder);
+        if self.viewed_new_folder.as_deref() == Some(folder.as_str()) {
+            self.viewed_new_folder = None;
         }
         self.push_requested = true;
         self.refresh_folders();
@@ -3345,11 +4081,16 @@ impl ByaMailApp {
             let _ = tx.send(PendingResult {
                 text,
                 new_mail: Vec::new(),
+                new_unread: Vec::new(),
+                sync_errors: Vec::new(),
+                synced_accounts: Vec::new(),
                 notify: false,
             });
         });
         self.pending = Some(rx);
         self.pending_label = format!("{} sign-in…", provider.label());
+        self.account_signin_active = true;
+        self.account_signin_provider = provider;
         self.set_status("Waiting for browser sign-in (complete it in your browser)…");
         self.start_poll(cx);
     }
@@ -3399,6 +4140,9 @@ impl ByaMailApp {
             let _ = tx.send(PendingResult {
                 text,
                 new_mail: Vec::new(),
+                new_unread: Vec::new(),
+                sync_errors: Vec::new(),
+                synced_accounts: Vec::new(),
                 notify: false,
             });
         });
@@ -3412,6 +4156,7 @@ impl ByaMailApp {
     fn field_text(&self, f: FieldId) -> &str {
         match f {
             FieldId::Search => &self.search,
+            FieldId::AccountFilter => &self.account_filter,
             FieldId::ComposeTo => self.compose.as_ref().map(|c| c.to.as_str()).unwrap_or(""),
             FieldId::ComposeCc => self.compose.as_ref().map(|c| c.cc.as_str()).unwrap_or(""),
             FieldId::ComposeBcc => self.compose.as_ref().map(|c| c.bcc.as_str()).unwrap_or(""),
@@ -3458,6 +4203,7 @@ impl ByaMailApp {
     fn field_text_mut(&mut self, f: FieldId) -> &mut String {
         match f {
             FieldId::Search => &mut self.search,
+            FieldId::AccountFilter => &mut self.account_filter,
             FieldId::ComposeTo => &mut self.compose.as_mut().expect("compose field").to,
             FieldId::ComposeCc => &mut self.compose.as_mut().expect("compose field").cc,
             FieldId::ComposeBcc => &mut self.compose.as_mut().expect("compose field").bcc,
@@ -4189,7 +4935,10 @@ impl ByaMailApp {
     ) -> gpui::AnyElement {
         let mut b = Button::new(id)
             .xsmall()
-            .icon(Icon::new(icon))
+            .h(px(25.0))
+            .px(px(8.0))
+            .rounded(px(5.0))
+            .icon(Icon::new(icon).size(px(14.0)))
             .disabled(!enabled)
             .tooltip(tip.to_string());
         if !label.is_empty() {
@@ -4316,176 +5065,377 @@ impl ByaMailApp {
     /// contacts / accounts / settings shortcuts.
     /// Kit title bar: the app draws the window chrome (transparent macOS
     /// titlebar), so the traffic lights sit in-line with our own header.
+    /// Application menu opened by the title-bar hamburger.
+    fn fill_app_menu(
+        mut menu: gpui_kit::component::menu::PopupMenu,
+        app: gpui::WeakEntity<ByaMailApp>,
+        has_account: bool,
+        busy: bool,
+    ) -> gpui_kit::component::menu::PopupMenu {
+        use gpui_kit::component::menu::PopupMenuItem;
+        let new_msg = {
+            let app = app.clone();
+            PopupMenuItem::new("Nova mensagem")
+                .icon(Icon::new(KitIcon::SquarePen))
+                .disabled(!has_account)
+                .on_click(move |_ev, _w, cx| {
+                    let _ = app.update(cx, |app, cx| {
+                        app.blur_fields();
+                        app.compose_new();
+                        if app.compose.is_some() {
+                            app.focus_request = Some(FieldId::ComposeTo);
+                        }
+                        cx.notify();
+                    });
+                })
+        };
+        let sync = {
+            let app = app.clone();
+            PopupMenuItem::new("Verificar novas mensagens")
+                .icon(Icon::new(KitIcon::RefreshCw))
+                .disabled(!has_account || busy)
+                .on_click(move |_ev, _w, cx| {
+                    let _ = app.update(cx, |app, cx| {
+                        app.blur_fields();
+                        app.start_sync(cx, true);
+                        cx.notify();
+                    });
+                })
+        };
+        let new_folder = {
+            let app = app.clone();
+            PopupMenuItem::new("Nova pasta…")
+                .icon(Icon::new(KitIcon::FolderPlus))
+                .disabled(!has_account)
+                .on_click(move |_ev, _w, cx| {
+                    let _ = app.update(cx, |app, cx| {
+                        app.blur_fields();
+                        app.open_new_folder();
+                        cx.notify();
+                    });
+                })
+        };
+        let filters = {
+            let app = app.clone();
+            PopupMenuItem::new("Filtros de mensagens…")
+                .icon(Icon::new(KitIcon::ListFilter))
+                .on_click(move |_ev, _w, cx| {
+                    let _ = app.update(cx, |app, cx| {
+                        app.blur_fields();
+                        app.close_top_overlay();
+                        app.show_filters = true;
+                        cx.notify();
+                    });
+                })
+        };
+        let contacts = {
+            let app = app.clone();
+            PopupMenuItem::new("Catálogo de endereços")
+                .icon(Icon::new(KitIcon::BookUser))
+                .on_click(move |_ev, _w, cx| {
+                    let _ = app.update(cx, |app, cx| {
+                        app.blur_fields();
+                        app.close_top_overlay();
+                        app.show_addrbook = true;
+                        cx.notify();
+                    });
+                })
+        };
+        let accounts = {
+            let app = app.clone();
+            PopupMenuItem::new("Contas")
+                .icon(Icon::new(KitIcon::AtSign))
+                .on_click(move |_ev, _w, cx| {
+                    let _ = app.update(cx, |app, cx| {
+                        app.blur_fields();
+                        app.close_top_overlay();
+                        app.show_accounts = true;
+                        cx.notify();
+                    });
+                })
+        };
+        let settings = {
+            let app = app.clone();
+            PopupMenuItem::new("Configurações")
+                .icon(Icon::new(KitIcon::Settings))
+                .on_click(move |_ev, _w, cx| {
+                    let _ = app.update(cx, |app, cx| {
+                        if app.compose.is_none() {
+                            app.blur_fields();
+                            app.close_top_overlay();
+                            app.show_accounts = false;
+                            app.show_settings = true;
+                            cx.notify();
+                        }
+                    });
+                })
+        };
+        let import = {
+            let app = app.clone();
+            PopupMenuItem::new("Importar do Thunderbird…")
+                .icon(Icon::new(KitIcon::Download))
+                .on_click(move |_ev, _w, cx| {
+                    let _ = app.update(cx, |app, cx| {
+                        app.blur_fields();
+                        app.import_mailboxes();
+                        cx.notify();
+                    });
+                })
+        };
+        let about = {
+            let app = app.clone();
+            PopupMenuItem::new("Sobre o Bya Mail")
+                .icon(Icon::new(KitIcon::Info))
+                .on_click(move |_ev, _w, cx| {
+                    let _ = app.update(cx, |app, cx| {
+                        app.blur_fields();
+                        app.close_top_overlay();
+                        app.show_about = true;
+                        cx.notify();
+                    });
+                })
+        };
+        menu = menu
+            .item(new_msg)
+            .item(sync)
+            .separator()
+            .item(new_folder)
+            .item(filters)
+            .item(contacts)
+            .item(accounts)
+            .item(settings)
+            .separator()
+            .item(import)
+            .item(about);
+        menu
+    }
+
+    /// Thunderbird-style window chrome: traffic lights stay native on
+    /// macOS, our own content adds the centered global search and the
+    /// hamburger menu on the right.
     fn title_bar(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let p = palette(cx);
-        let context = match self.view {
-            AppView::Mail => self.selected_folder.clone(),
-            AppView::Calendar => "Calendar".to_string(),
+        let app = cx.weak_entity();
+        let has_account = !self.profile.accounts.is_empty();
+        let busy = self.pending.is_some();
+        let keycap = |k: &'static str| {
+            div()
+                .w(px(17.0))
+                .h(px(17.0))
+                .rounded(px(3.0))
+                .border_1()
+                .border_color(p.input)
+                .bg(p.soft)
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(10.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(p.muted)
+                .child(k)
         };
-        let account = self
-            .profile
-            .accounts
-            .first()
-            .map(|a| a.email.clone())
-            .unwrap_or_default();
+        let search = match self.inputs.get(&FieldId::Search) {
+            Some(state) => div()
+                .w_full()
+                .min_w_0()
+                .child(
+                    Input::new(state)
+                        .appearance(false)
+                        .bordered(false)
+                        .focus_bordered(false)
+                        .small()
+                        .prefix(
+                            Icon::new(KitIcon::Search)
+                                .size(px(15.0))
+                                .text_color(p.muted),
+                        )
+                        .suffix(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(4.0))
+                                .child(keycap("⌘"))
+                                .child(keycap("K")),
+                        )
+                        .cleanable(true),
+                )
+                .into_any_element(),
+            None => div().w_full().into_any_element(),
+        };
+        let search_box = div()
+            .w_full()
+            .h(px(28.0))
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(p.input)
+            .bg(p.surface)
+            .px(px(8.0))
+            .flex()
+            .items_center()
+            .child(search);
+        let menu_button = Button::new("title-menu")
+            .ghost()
+            .xsmall()
+            .w(px(30.0))
+            .h(px(30.0))
+            .icon(Icon::new(KitIcon::Menu).size(px(20.0)))
+            .tooltip("Menu")
+            .dropdown_menu(move |menu, _window, _cx| {
+                Self::fill_app_menu(menu, app.clone(), has_account, busy)
+            });
         TitleBar::new()
+            .h(px(44.0))
+            .pl(px(0.0))
             .child(
                 div()
-                    .flex_1()
+                    .w_full()
+                    .h_full()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .justify_center()
-                    .gap_2()
-                    .text_sm()
+                    .child(div().flex_1().min_w_0())
                     .child(
                         div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.fg)
-                            .child(context),
+                            .w(gpui::relative(0.45))
+                            .flex_none()
+                            .child(search_box),
                     )
-                    .when(!account.is_empty(), |d| {
-                        d.child(div().text_color(p.faint).child("·"))
-                            .child(div().text_color(p.muted).child(account))
-                    }),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .justify_end()
+                            .items_center()
+                            .pr(px(16.0))
+                            .child(menu_button),
+                    ),
             )
-            .child(div().w(px(80.0)))
             .into_any_element()
     }
 
     fn nav_rail(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let p = palette(cx);
-        let unread = self.inbox_unread();
         let item = |id: &'static str,
                     icon: KitIcon,
-                    label: &'static str,
                     active: bool,
-                    badge: Option<String>,
                     cx: &mut Context<Self>,
                     f: Box<dyn Fn(&mut ByaMailApp)>| {
-            let mut ic = div()
-                .relative()
-                .w(px(40.0))
-                .h(px(32.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded_lg()
-                .child(Icon::new(icon).size(px(18.0)).text_color(if active {
-                    p.accent
-                } else {
-                    p.muted
-                }));
-            ic = if active {
-                ic.bg(p.accent.opacity(0.14))
-            } else {
-                ic.group_hover(id, |s| s.bg(p.hover))
-            };
-            if let Some(b) = badge {
-                ic = ic.child(
-                    div()
-                        .absolute()
-                        .top(px(-3.0))
-                        .right(px(-2.0))
-                        .min_w(px(16.0))
-                        .h(px(16.0))
-                        .px(px(4.0))
-                        .rounded_full()
-                        .bg(p.accent)
-                        .border_2()
-                        .border_color(p.sidebar)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_color(p.accent_fg)
-                        .text_size(px(9.0))
-                        .font_weight(FontWeight::BOLD)
-                        .child(b),
-                );
-            }
             div()
                 .id(id)
                 .group(id)
+                .w(px(34.0))
+                .h(px(34.0))
                 .flex()
-                .flex_col()
+                .flex_none()
                 .items_center()
-                .gap(px(3.0))
-                .w(px(56.0))
-                .py(px(4.0))
+                .justify_center()
+                .rounded(px(8.0))
                 .cursor_pointer()
+                .when(active, |d| {
+                    d.bg(p.accent)
+                        .shadow_sm()
+                        .child(Icon::new(icon).size(px(20.0)).text_color(p.accent_fg))
+                })
+                .when(!active, |d| {
+                    d.group_hover(id, |s| s.bg(p.hover))
+                        .child(Icon::new(icon).size(px(20.0)).text_color(p.muted))
+                })
                 .on_click(cx.listener(move |app, _ev, _w, cx| {
                     f(app);
                     cx.notify();
                 }))
-                .child(ic)
-                .child(
-                    div()
-                        .text_size(px(10.0))
-                        .font_weight(if active {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::MEDIUM
-                        })
-                        .text_color(if active { p.fg } else { p.muted })
-                        .child(label),
-                )
                 .into_any_element()
         };
-        let badge = (unread > 0).then(|| {
-            if unread > 99 {
-                "99+".to_string()
-            } else {
-                unread.to_string()
-            }
-        });
         let mail = item(
             "nav-mail",
             KitIcon::Mail,
-            "Mail",
             self.view == AppView::Mail,
-            badge,
             cx,
             Box::new(|app| app.switch_view(AppView::Mail)),
-        );
-        let cal = item(
-            "nav-cal",
-            KitIcon::CalendarDays,
-            "Calendar",
-            self.view == AppView::Calendar,
-            None,
-            cx,
-            Box::new(|app| app.switch_view(AppView::Calendar)),
         );
         let contacts = item(
             "nav-contacts",
             KitIcon::BookUser,
-            "Contacts",
-            false,
-            None,
+            self.show_addrbook,
             cx,
             Box::new(|app| app.show_addrbook = true),
+        );
+        let cal = item(
+            "nav-cal",
+            KitIcon::CalendarDays,
+            self.view == AppView::Calendar,
+            cx,
+            Box::new(|app| app.switch_view(AppView::Calendar)),
+        );
+        let tasks = item(
+            "nav-tasks",
+            KitIcon::SquareCheckBig,
+            false,
+            cx,
+            Box::new(|app| app.set_status("Tarefas em breve")),
+        );
+        let chat = item(
+            "nav-chat",
+            KitIcon::MessagesSquare,
+            false,
+            cx,
+            Box::new(|app| app.set_status("Chat em breve")),
+        );
+        let settings = item(
+            "nav-settings",
+            KitIcon::Settings,
+            self.show_settings || self.show_accounts,
+            cx,
+            Box::new(|app| {
+                if app.compose.is_none() {
+                    app.close_top_overlay();
+                    app.show_accounts = false;
+                    app.show_settings = true;
+                }
+            }),
+        );
+        let collapsed = self.folder_collapsed;
+        let collapse = item(
+            "nav-collapse",
+            if collapsed {
+                KitIcon::PanelLeftOpen
+            } else {
+                KitIcon::PanelLeftClose
+            },
+            false,
+            cx,
+            Box::new(move |app| {
+                app.folder_collapsed = !app.folder_collapsed;
+                app.set_status(if app.folder_collapsed {
+                    "Painel de pastas recolhido"
+                } else {
+                    "Painel de pastas expandido"
+                });
+            }),
         );
         div()
             .flex()
             .flex_col()
             .items_center()
-            .gap_2()
+            .gap(px(7.0))
             .w(px(RAIL_W))
             .flex_none()
             .h_full()
-            .py(px(12.0))
-            .bg(p.sidebar)
+            .pt(px(10.0))
+            .pb(px(8.0))
+            .bg(p.rail)
             .border_r_1()
             .border_color(p.border)
-            .child(
-                div()
-                    .pb(px(8.0))
-                    .child(app_icon("app-icon-rail", 34.0, 9.0)),
-            )
             .child(mail)
-            .child(cal)
-            .child(div().flex_1())
             .child(contacts)
+            .child(cal)
+            .child(tasks)
+            .child(chat)
+            .child(div().flex_1())
+            .child(settings)
+            .child(collapse)
             .into_any_element()
     }
 
@@ -4700,6 +5650,9 @@ impl ByaMailApp {
 
     /// Effective sidebar width clamped to the current window.
     fn sidebar_width(&self, window_w: f32) -> f32 {
+        if self.folder_collapsed {
+            return 0.0;
+        }
         let max = (window_w - RAIL_W - MIN_CONTENT_W).max(MIN_SIDEBAR_W);
         self.sidebar_w.clamp(MIN_SIDEBAR_W, max)
     }
@@ -4710,16 +5663,16 @@ impl ByaMailApp {
         self.list_h.clamp(MIN_LIST_H, max)
     }
 
-    /// Column widths (status, sender, subject, date) for the current window.
-    /// Status is fixed, subject takes the remainder; sender and date are
-    /// user-resizable and clamped so subject always keeps room.
+    /// Column widths `(status, subject, sender, date)` for the current
+    /// window. Status is fixed, subject takes the remainder; sender and date
+    /// are user-resizable and clamped so subject always keeps room.
     fn list_column_widths(&self, window_w: f32) -> (f32, f32, f32, f32) {
         let content_px = if window_w > 0.0 {
             (window_w - RAIL_W - self.sidebar_width(window_w)).max(240.0)
         } else {
             LIST_PANE_W
         };
-        let inner = (content_px - 16.0).max(200.0);
+        let inner = (content_px - 8.0).max(200.0);
         let status = STATUS_COL_W.min(inner * 0.22);
         let available = (inner - status).max(120.0);
         let mut sender = self.col_sender_w.max(MIN_SENDER_COL_W);
@@ -4732,7 +5685,7 @@ impl ByaMailApp {
             sender = (sender - rest).max(MIN_SENDER_COL_W);
         }
         let subject = (available - sender - date).max(60.0);
-        (status, sender, subject, date)
+        (status, subject, sender, date)
     }
 
     fn set_sort(&mut self, col: SortCol, cx: &mut Context<Self>) {
@@ -4796,11 +5749,6 @@ impl ByaMailApp {
         // legacy folders (or when no account exists at all).
         let mut groups: Vec<(String, String, String, bool)> = Vec::new();
         for a in &self.profile.accounts {
-            let title = if a.name.is_empty() {
-                a.email.clone()
-            } else {
-                a.name.clone()
-            };
             let proto = if a.imap.is_some() {
                 "IMAP"
             } else if a.pop3.is_some() {
@@ -4808,12 +5756,14 @@ impl ByaMailApp {
             } else {
                 "Mail"
             };
-            let subtitle = if a.email.is_empty() {
-                proto.to_string()
+            let title = if !a.email.is_empty() {
+                a.email.clone()
+            } else if !a.name.is_empty() {
+                a.name.clone()
             } else {
-                format!("{} · {}", proto, a.email)
+                proto.to_string()
             };
-            groups.push((account_scope(&a.id), title, subtitle, false));
+            groups.push((a.id.clone(), account_scope(&a.id), title, false));
         }
         let local_has_scoped = self
             .folders
@@ -4824,14 +5774,27 @@ impl ByaMailApp {
         });
         if local_has_scoped || local_has_legacy {
             groups.push((
+                LOCAL_FOLDERS_ACCOUNT_ID.to_string(),
                 local_scope.clone(),
                 "Local Folders".to_string(),
-                "Thunderbird local mail".to_string(),
                 true,
             ));
         }
 
-        for (scope, title, subtitle, is_local) in groups {
+        let mut group_no = 0usize;
+        for (acct_id, scope, title, is_local) in groups {
+            if group_no > 0 {
+                rows.push(
+                    div()
+                        .flex_none()
+                        .h(px(1.0))
+                        .mx(px(4.0))
+                        .my(px(4.0))
+                        .bg(p.border.opacity(0.45))
+                        .into_any_element(),
+                );
+            }
+            group_no += 1;
             let mut idx: Vec<usize> = self
                 .folders
                 .iter()
@@ -4854,14 +5817,8 @@ impl ByaMailApp {
                 rank(ra).cmp(&rank(rb)).then_with(|| ra.cmp(rb))
             });
 
-            let active = account_scope_of(&self.selected_folder)
-                .map(|s| s == scope)
-                .unwrap_or(is_local);
             let collapsed = self.collapsed_accounts.contains(&scope);
-            let group_unread: usize = idx
-                .iter()
-                .map(|&i| self.folders[i].unread)
-                .sum();
+            let sync_err = self.sync_errors.get(&acct_id).cloned();
             let click_scope = scope.clone();
             let header_title = title.clone();
             let mut header = div()
@@ -4869,17 +5826,19 @@ impl ByaMailApp {
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap_2()
-                .h(px(40.0))
-                .px(px(8.0))
-                .rounded_md()
+                .gap(px(5.0))
+                .h(px(27.0))
+                .px(px(4.0))
+                .rounded(px(4.0))
                 .flex_none()
                 .cursor_pointer()
+                .hover(|s| s.bg(p.hover))
                 .on_click(cx.listener(move |app, _ev, _window, cx| {
                     app.blur_fields();
                     if !app.collapsed_accounts.remove(&click_scope) {
                         app.collapsed_accounts.insert(click_scope.clone());
                     }
+                    app.save_collapsed_accounts();
                     cx.notify();
                 }))
                 .child(
@@ -4891,48 +5850,38 @@ impl ByaMailApp {
                     .size(px(12.0))
                     .text_color(p.muted),
                 )
-                .child(self.avatar(&title, 24.0))
+                .child(
+                    div().flex_none().child(
+                        img(folder_icons::account_icon_path())
+                            .w(px(17.0))
+                            .h(px(17.0))
+                            .object_fit(ObjectFit::Contain),
+                    ),
+                )
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .child(
-                            div()
-                                .truncate()
-                                .text_sm()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(p.fg)
-                                .child(header_title),
-                        )
-                        .child(
-                            div()
-                                .truncate()
-                                .text_xs()
-                                .text_color(p.muted)
-                                .child(subtitle),
-                        ),
-                );
-            if group_unread > 0 {
-                header = header.child(
-                    div()
-                        .flex_none()
-                        .rounded_full()
-                        .px(px(7.0))
-                        .py(px(1.0))
-                        .text_xs()
+                        .truncate()
+                        .text_size(px(13.0))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .bg(p.accent.opacity(0.14))
-                        .text_color(p.accent)
-                        .child(group_unread.to_string()),
+                        .text_color(p.fg)
+                        .child(header_title),
+                );
+            if let Some(err) = sync_err {
+                header = header.child(
+                    Button::new(SharedString::from(format!("acct-err-{}", scope)))
+                        .ghost()
+                        .xsmall()
+                        .icon(Icon::new(KitIcon::CircleAlert).size(px(13.0)).text_color(p.danger))
+                        .tooltip(format!("Erro de sincronização: {err}"))
+                        .on_click(cx.listener(|app, _ev, _w, cx| {
+                            cx.stop_propagation();
+                            app.show_accounts = true;
+                            cx.notify();
+                        })),
                 );
             }
-            header = if active {
-                header.bg(p.accent.opacity(0.08))
-            } else {
-                header.hover(|s| s.bg(p.hover))
-            };
             rows.push(header.into_any_element());
 
             if collapsed {
@@ -4947,28 +5896,36 @@ impl ByaMailApp {
                     FolderRow::Folder(rel_i) => &self.folders[idx[rel_i]],
                     FolderRow::Group(path) => {
                         let depth = path.matches('/').count();
-                        let label = path.rsplit('/').next().unwrap_or(&path).to_string();
+                        let label = folder_ui_name(&path)
+                            .rsplit('/')
+                            .next()
+                            .unwrap_or(&path)
+                            .to_string();
+                        let icon_name = path.rsplit('/').next().unwrap_or(&path);
                         rows.push(
                             div()
                                 .flex()
                                 .flex_row()
                                 .items_center()
-                                .gap(px(9.0))
-                                .pl(px(34.0 + depth as f32 * 14.0))
-                                .pr(px(10.0))
-                                .h(px(31.0))
+                                .gap(px(7.0))
+                                .pl(px(29.0 + depth as f32 * 14.0))
+                                .pr(px(7.0))
+                                .h(px(25.0))
                                 .flex_none()
                                 .child(
-                                    Icon::new(KitIcon::Folder)
-                                        .size(px(14.0))
-                                        .text_color(p.muted),
+                                    div().flex_none().child(
+                                        img(folder_icons::folder_icon_path(icon_name))
+                                            .w(px(16.0))
+                                            .h(px(16.0))
+                                            .object_fit(ObjectFit::Contain),
+                                    ),
                                 )
                                 .child(
                                     div()
                                         .flex_1()
                                         .min_w_0()
                                         .truncate()
-                                        .text_sm()
+                                        .text_size(px(12.5))
                                         .text_color(p.muted)
                                         .child(label),
                                 )
@@ -4978,10 +5935,12 @@ impl ByaMailApp {
                     }
                 };
                 let selected = f.name == self.selected_folder;
+                let folder_new = self.folder_new_count(&f.name);
+                let has_new = folder_new > 0;
                 let name = f.name.clone();
                 let rel_name = unscoped_folder(&f.name);
                 let depth = rel_name.matches('/').count();
-                let leaf_label = rel_name
+                let leaf_label = folder_ui_name(rel_name)
                     .rsplit('/')
                     .next()
                     .unwrap_or(rel_name)
@@ -4991,11 +5950,11 @@ impl ByaMailApp {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(9.0))
-                    .rounded_md()
-                    .pl(px(34.0 + depth as f32 * 14.0))
-                    .pr(px(10.0))
-                    .h(px(31.0))
+                    .gap(px(7.0))
+                    .rounded(px(4.0))
+                    .pl(px(29.0 + depth as f32 * 14.0))
+                    .pr(px(7.0))
+                    .h(px(25.0))
                     .flex_none()
                     .cursor_pointer()
                     .on_click(cx.listener(move |app, _ev, _window, cx| {
@@ -5004,55 +5963,70 @@ impl ByaMailApp {
                         cx.notify();
                     }))
                     .child(
-                        Icon::new(folder_icon(rel_name))
-                            .size(px(14.0))
-                            .text_color(if selected { p.accent } else { p.muted }),
+                        div().flex_none().child(
+                            img(folder_icons::folder_icon_path(rel_name))
+                                .w(px(16.0))
+                                .h(px(16.0))
+                                .object_fit(ObjectFit::Contain),
+                        ),
                     )
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_sm()
-                            .font_weight(if selected || f.unread > 0 {
+                            .text_size(px(12.5))
+                            .font_weight(if has_new || f.unread > 0 {
                                 FontWeight::SEMIBOLD
                             } else {
                                 FontWeight::NORMAL
                             })
-                            .text_color(if selected { p.accent } else { p.fg })
+                            .text_color(p.fg)
                             .child(leaf_label),
                     );
                 row = if selected {
-                    row.bg(p.accent.opacity(0.12))
+                    row.bg(p.sidebar_selected)
                 } else {
                     row.hover(|s| s.bg(p.hover))
                 };
-                if f.unread > 0 {
-                    row = row.child(
-                        div()
-                            .flex_none()
-                            .rounded_full()
-                            .px(px(7.0))
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .bg(if selected {
-                                p.accent
-                            } else {
-                                p.accent.opacity(0.14)
-                            })
-                            .text_color(if selected { p.accent_fg } else { p.accent })
-                            .child(f.unread.to_string()),
-                    );
+                if f.unread > 0 || has_new {
+                    let badge_num = if has_new {
+                        f.unread.max(folder_new)
+                    } else {
+                        f.unread
+                    };
+                    if selected || has_new {
+                        row = row.child(
+                            div()
+                                .flex_none()
+                                .rounded_full()
+                                .px(px(7.0))
+                                .py(px(1.0))
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::BOLD)
+                                .bg(p.accent)
+                                .text_color(p.accent_fg)
+                                .child(format_count(badge_num)),
+                        );
+                    } else {
+                        row = row.child(
+                            div()
+                                .flex_none()
+                                .pl(px(8.0))
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.muted)
+                                .child(format_count(badge_num)),
+                        );
+                    }
                 } else if f.total > 0 {
                     row = row.child(
                         div()
                             .flex_none()
-                            .rounded_full()
-                            .px(px(7.0))
-                            .text_xs()
+                            .pl(px(8.0))
+                            .text_size(px(11.0))
                             .text_color(p.muted)
-                            .bg(p.soft)
-                            .child(f.total.to_string()),
+                            .child(format_count(f.total)),
                     );
                 }
                 let app = cx.weak_entity();
@@ -5077,44 +6051,78 @@ impl ByaMailApp {
             rows.push(
                 div()
                     .px(px(10.0))
-                    .text_sm()
+                    .py(px(6.0))
+                    .text_size(px(12.0))
                     .text_color(p.muted)
-                    .child("No folders yet")
+                    .child("Nenhuma conta configurada")
+                    .into_any_element(),
+            );
+            rows.push(
+                div()
+                    .px(px(6.0))
+                    .pt(px(4.0))
+                    .child(Self::action_button(
+                        "fp-add-account",
+                        KitIcon::Plus,
+                        "Adicionar conta",
+                        BtnStyle::Normal,
+                        true,
+                        cx,
+                        |app, _cx| app.open_add_account(),
+                    ))
                     .into_any_element(),
             );
         }
-        let mut col = div()
+
+        let app = cx.weak_entity();
+        let busy = self.pending.is_some();
+        let more = Button::new("fp-more")
+            .ghost()
+            .xsmall()
+            .w(px(30.0))
+            .h(px(30.0))
+            .icon(Icon::new(KitIcon::Ellipsis).size(px(18.0)))
+            .tooltip("Mais ações")
+            .dropdown_menu(move |menu, _window, _cx| {
+                Self::fill_app_menu(menu, app.clone(), has_account, busy)
+            });
+        let compose_row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .flex_none()
+            .px(px(10.0))
+            .pt(px(8.0))
+            .pb(px(8.0))
+            .child(
+                Button::new("fp-compose")
+                    .primary()
+                    .w(px(186.0))
+                    .h(px(30.0))
+                    .rounded(px(5.0))
+                    .icon(Icon::new(KitIcon::Plus).size(px(15.0)))
+                    .label("Nova mensagem")
+                    .disabled(!has_account)
+                    .on_click(cx.listener(|app, _ev, _w, cx| {
+                        app.compose_new();
+                        if app.compose.is_some() {
+                            app.focus_request = Some(FieldId::ComposeTo);
+                        }
+                        cx.notify();
+                    })),
+            )
+            .child(more);
+        div()
             .flex()
             .flex_col()
             .w(px(width))
             .flex_none()
             .h_full()
             .bg(p.sidebar)
-            .child(
-                div()
-                    .px(px(12.0))
-                    .h(px(56.0))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .border_b_1()
-                    .border_color(p.border)
-                    .child(
-                        Button::new("fp-compose")
-                            .primary()
-                            .w_full()
-                            .icon(Icon::new(KitIcon::SquarePen))
-                            .label("New message")
-                            .disabled(!has_account)
-                            .on_click(cx.listener(|app, _ev, _w, cx| {
-                                app.compose_new();
-                                if app.compose.is_some() {
-                                    app.focus_request = Some(FieldId::ComposeTo);
-                                }
-                                cx.notify();
-                            })),
-                    ),
-            )
+            .border_r_1()
+            .border_color(p.border)
+            .child(compose_row)
             .child(
                 div()
                     .id("folder-scroll")
@@ -5124,91 +6132,12 @@ impl ByaMailApp {
                     .min_h_0()
                     .flex()
                     .flex_col()
-                    .gap(px(1.0))
-                    .px(px(8.0))
-                    .py(px(10.0))
-                    .child(
-                        div()
-                            .px(px(10.0))
-                            .pb(px(6.0))
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.faint)
-                            .child("ACCOUNTS"),
-                    )
+                    .pt(px(1.0))
+                    .pb(px(10.0))
+                    .px(px(4.0))
                     .children(rows),
-            );
-        let footer = if let Some(acct) = self.profile.accounts.first() {
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .child(self.avatar(
-                    if acct.name.is_empty() {
-                        &acct.email
-                    } else {
-                        &acct.name
-                    },
-                    30.0,
-                ))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .child(
-                            div()
-                                .truncate()
-                                .text_sm()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(p.fg)
-                                .child(if acct.name.is_empty() {
-                                    acct.email.clone()
-                                } else {
-                                    acct.name.clone()
-                                }),
-                        )
-                        .child(
-                            div()
-                                .truncate()
-                                .text_xs()
-                                .text_color(p.muted)
-                                .child(self.sync_status_line()),
-                        ),
-                )
-        } else {
-            div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(p.muted)
-                        .child("No account configured."),
-                )
-                .child(Self::action_button(
-                    "add-account-first",
-                    KitIcon::Plus,
-                    "Add account",
-                    BtnStyle::Normal,
-                    true,
-                    cx,
-                    |app, _cx| app.open_add_account(),
-                ))
-        };
-        col = col.child(
-            div()
-                .flex_none()
-                .px(px(12.0))
-                .py(px(10.0))
-                .border_t_1()
-                .border_color(p.border)
-                .child(footer),
-        );
-        col.into_any_element()
+            )
+            .into_any_element()
     }
 
     fn column_header(
@@ -5236,12 +6165,18 @@ impl ByaMailApp {
             .cursor_pointer()
             .hover(|s| s.bg(p.hover))
             .on_click(cx.listener(move |app, _ev, _w, cx| app.set_sort(col, cx)))
+            .children((col == SortCol::Date).then(|| {
+                Icon::new(KitIcon::Clock)
+                    .size(px(13.0))
+                    .mr(px(3.0))
+                    .text_color(p.muted)
+            }))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .text_size(px(11.0))
+                    .text_size(px(11.5))
                     .font_weight(if active {
                         FontWeight::SEMIBOLD
                     } else {
@@ -5257,8 +6192,8 @@ impl ByaMailApp {
                     } else {
                         KitIcon::ChevronUp
                     })
-                    .size(px(11.0))
-                    .text_color(p.accent),
+                    .size(px(12.0))
+                    .text_color(p.muted),
                 )
             });
         if let Some(which) = resize {
@@ -5276,14 +6211,15 @@ impl ByaMailApp {
                         MouseButton::Left,
                         cx.listener(move |app, ev: &MouseDownEvent, _window, cx| {
                             cx.stop_propagation();
-                            let start_w = match which {
-                                ColResize::Sender => app.col_sender_w,
-                                ColResize::Date => app.col_date_w,
+                            let (start_w, aux_w) = match which {
+                                ColResize::Sender => (app.col_sender_w, 0.0),
+                                ColResize::Date => (app.col_date_w, app.col_sender_w),
                             };
                             app.resize_drag = Some(ResizeDrag::Column {
                                 which,
                                 start_x: ev.position.x.as_f32(),
                                 start_w,
+                                aux_w,
                             });
                             cx.notify();
                         }),
@@ -5316,79 +6252,106 @@ impl ByaMailApp {
             special_folder(&m.folder),
             Some(SpecialFolder::Sent | SpecialFolder::Drafts | SpecialFolder::Outbox)
         );
-        // People, not headers: list rows show display names only.
-        let person = display_names(m.sender_label());
         let who = if is_sent_like && !m.to.is_empty() {
-            format!("To: {}", display_names(&m.to))
+            format!("Para: {}", m.to)
         } else {
-            person.clone()
+            m.sender_label().to_string()
         };
-        let (status_w, sender_w, subject_w, date_w) = self.list_column_widths(window_width);
+        let (status_w, subject_w, sender_w, date_w) = self.list_column_widths(window_width);
         let date_label = date_friendly(match collapsed {
             Some(t) => Some(t.latest),
             None => m.date.or(m.internal_date),
         });
-        let date_shown = ellipsize(&date_label, ((date_w - 8.0) / 10.5 * 0.92).max(2.0));
+        let date_shown = ellipsize(&date_label, (((date_w - 10.0).max(16.0)) / 11.0 * 0.95).max(2.0));
         let badge_px = if thread.is_some() { 36.0 } else { 0.0 };
-        let sender_inner = (sender_w - indent - badge_px - 8.0).max(16.0);
-        let who_shown = ellipsize(&who, (sender_inner / 12.0 * 0.92).max(2.0));
+        let subject_inner = (subject_w - indent - badge_px - 10.0).max(16.0);
         let subject_shown = ellipsize(
             if m.subject.is_empty() {
-                "(no subject)"
+                "(sem assunto)"
             } else {
                 &m.subject
             },
-            (((subject_w - 12.0).max(16.0)) / 12.0 * 0.92).max(2.0),
+            (subject_inner / 12.5 * 0.95).max(2.0),
         );
+        let sender_inner = (sender_w - 12.0).max(16.0);
+        let who_shown = ellipsize(&who, (sender_inner / 12.5 * 0.95).max(2.0));
+        let text_color = if selected {
+            p.accent_fg
+        } else if show_unread {
+            p.fg
+        } else {
+            p.fg.opacity(0.82)
+        };
+        let date_color = if selected {
+            p.accent_fg.opacity(0.92)
+        } else {
+            p.muted
+        };
         let id_clone = m.id.clone();
         let mut status = div()
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(3.0))
+            .gap(px(6.0))
             .flex_none()
             .w(px(status_w))
             .h_full()
+            .pl(px(10.0))
             .overflow_hidden()
             .child(
-                div().w(px(8.0)).flex_none().child(
-                    div()
-                        .w(px(6.0))
-                        .h(px(6.0))
-                        .rounded_full()
-                        .when(show_unread, |d| d.bg(p.accent)),
+                div().w(px(16.0)).h(px(16.0)).flex_none().flex().items_center().justify_center().child(
+                    Icon::new(if flagged {
+                        KitIcon::StarFill
+                    } else {
+                        KitIcon::Star
+                    })
+                    .size(px(if flagged { 14.0 } else { 15.0 }))
+                    .text_color(if flagged {
+                        p.warning
+                    } else if selected {
+                        p.accent_fg.opacity(0.82)
+                    } else {
+                        p.muted.opacity(0.32)
+                    }),
                 ),
             );
-        if let Some(dots) = self.tag_dots(&m.id, &m.tags, p.muted) {
-            status = status.child(dots);
+        if show_unread {
+            status = status.child(
+                Icon::new(KitIcon::Circle)
+                    .size(px(12.0))
+                    .flex_none()
+                    .text_color(if selected { p.accent_fg } else { p.accent }),
+            );
+        } else if m.has_attachments {
+            status = status.child(
+                Icon::new(KitIcon::Paperclip)
+                    .size(px(13.0))
+                    .text_color(if selected { p.accent_fg } else { p.muted }),
+            );
         }
-        if m.has_attachments {
+        if show_unread && m.has_attachments {
             status = status.child(
                 Icon::new(KitIcon::Paperclip)
                     .size(px(12.0))
-                    .text_color(p.muted),
+                    .text_color(if selected { p.accent_fg } else { p.muted }),
             );
         }
-        if flagged {
-            status = status.child(
-                Icon::new(KitIcon::Star)
-                    .size(px(12.0))
-                    .text_color(p.warning),
-            );
+        if let Some(dots) = self.tag_dots(&m.id, &m.tags, if selected { p.accent_fg } else { p.muted }) {
+            status = status.child(dots);
         }
-        let mut sender_cell = div()
+        let mut subject_cell = div()
             .flex()
             .flex_row()
             .items_center()
             .gap(px(4.0))
             .flex_none()
-            .w(px(sender_w))
+            .w(px(subject_w))
             .min_w_0()
-            .pl(px(indent))
-            .pr(px(4.0));
+            .pl(px(indent + 6.0))
+            .pr(px(12.0));
         if let Some(badge) = thread {
             let (t, expanded) = (badge.thread, badge.expanded);
-            sender_cell = sender_cell.child(
+            subject_cell = subject_cell.child(
                 Button::new(SharedString::from(format!("thread-{}", m.id)))
                     .ghost()
                     .xsmall()
@@ -5399,9 +6362,9 @@ impl ByaMailApp {
                     }))
                     .label(badge.count.to_string())
                     .tooltip(if expanded {
-                        "Collapse thread (←)"
+                        "Recolher conversa (←)"
                     } else {
-                        "Expand thread (→)"
+                        "Expandir conversa (→)"
                     })
                     .on_click(cx.listener(move |app, _ev, _w, cx| {
                         cx.stop_propagation();
@@ -5410,28 +6373,77 @@ impl ByaMailApp {
                     })),
             );
         }
-        sender_cell = sender_cell.child(
+        subject_cell = subject_cell.child(
             div()
                 .flex_1()
                 .min_w_0()
                 .truncate()
-                .text_size(px(12.0))
-                .font_weight(if show_unread {
+                .text_size(px(12.5))
+                .font_weight(if selected {
                     FontWeight::SEMIBOLD
+                } else if show_unread {
+                    FontWeight::BOLD
                 } else {
-                    FontWeight::MEDIUM
+                    FontWeight::NORMAL
                 })
-                .text_color(p.fg)
-                .child(who_shown),
+                .text_color(text_color)
+                .child(subject_shown),
         );
+        let sender_cell = div()
+            .flex_none()
+            .w(px(sender_w))
+            .min_w_0()
+            .px(px(6.0))
+            .truncate()
+            .text_size(px(12.5))
+            .font_weight(if selected {
+                FontWeight::MEDIUM
+            } else if show_unread {
+                FontWeight::BOLD
+            } else {
+                FontWeight::NORMAL
+            })
+            .text_color(text_color)
+            .child(who_shown);
+        let date_cell = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(5.0))
+            .flex_none()
+            .w(px(date_w))
+            .min_w_0()
+            .pl(px(4.0))
+            .pr(px(2.0))
+            .child(
+                Icon::new(KitIcon::Clock)
+                    .size(px(12.0))
+                    .flex_none()
+                    .text_color(date_color.opacity(0.8)),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(11.5))
+                    .font_weight(if selected {
+                        FontWeight::MEDIUM
+                    } else if show_unread {
+                        FontWeight::BOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(date_color)
+                    .child(date_shown),
+            );
         let mut row = div()
             .id(SharedString::from(format!("msg-{}", m.id)))
             .flex()
             .flex_row()
             .items_center()
             .w_full()
-            .h(px(28.0))
-            .rounded_md()
+            .h(px(26.0))
+            .pr(px(8.0))
             .cursor_pointer()
             .on_click(cx.listener(move |app, _ev, _window, cx| {
                 app.blur_fields();
@@ -5439,37 +6451,11 @@ impl ByaMailApp {
                 cx.notify();
             }))
             .child(status)
+            .child(subject_cell)
             .child(sender_cell)
-            .child(
-                div()
-                    .flex_none()
-                    .w(px(subject_w))
-                    .min_w_0()
-                    .px(px(6.0))
-                    .truncate()
-                    .text_size(px(12.0))
-                    .text_color(if show_unread { p.fg } else { p.muted })
-                    .font_weight(if show_unread {
-                        FontWeight::MEDIUM
-                    } else {
-                        FontWeight::NORMAL
-                    })
-                    .child(subject_shown),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .w(px(date_w))
-                    .min_w_0()
-                    .pl(px(6.0))
-                    .pr(px(2.0))
-                    .truncate()
-                    .text_size(px(10.5))
-                    .text_color(if show_unread { p.accent } else { p.muted })
-                    .child(date_shown),
-            );
+            .child(date_cell);
         row = if selected {
-            row.bg(p.accent.opacity(0.12))
+            row.bg(p.accent)
         } else {
             row.hover(|s| s.bg(p.hover))
         };
@@ -5491,7 +6477,6 @@ impl ByaMailApp {
         // content, and short names pull the columns inward.
         div()
             .w_full()
-            .px(px(8.0))
             .child(row.context_menu(move |menu, window, cx| {
                 Self::message_context_menu(menu, window, cx, app.clone(), ctx.clone())
             }))
@@ -5506,72 +6491,131 @@ impl ByaMailApp {
     ) -> gpui::AnyElement {
         let p = palette(cx);
         let folder_info = self.folders.iter().find(|f| f.name == self.selected_folder);
-        let (total, unread) = folder_info.map(|f| (f.total, f.unread)).unwrap_or((0, 0));
-        let mut sub = format!("{} messages", total);
-        if unread > 0 {
-            sub = format!("{} · {} unread", sub, unread);
-        }
-        if !self.search.is_empty() {
-            sub = format!(
-                "{} matching “{}”",
-                self.metas.len(),
+        let total = folder_info.map(|f| f.total).unwrap_or(0);
+        let folder_title = folder_ui_name(&self.selected_folder);
+        let count = if self.search.trim().is_empty() {
+            total
+        } else {
+            self.metas.len()
+        };
+        let count_label = if self.search.trim().is_empty() {
+            format!(
+                "{} {}",
+                format_count(count),
+                if count == 1 { "mensagem" } else { "mensagens" }
+            )
+        } else {
+            format!(
+                "{} resultado{} para “{}”",
+                count,
+                if count == 1 { "" } else { "s" },
                 truncate(&self.search, 24)
-            );
-        }
+            )
+        };
         let header = div()
             .flex()
-            .flex_col()
-            .justify_center()
-            .px(px(18.0))
-            .h(px(46.0))
+            .flex_row()
+            .items_center()
+            .gap(px(9.0))
+            .px(px(14.0))
+            .h(px(39.0))
             .flex_none()
             .child(
                 div()
-                    .text_size(px(14.0))
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_size(px(17.0))
+                    .font_weight(FontWeight::BOLD)
                     .text_color(p.fg)
-                    .child(unscoped_folder(&self.selected_folder).to_string()),
+                    .child(folder_title),
             )
             .child(
                 div()
-                    .text_size(px(11.0))
+                    .text_size(px(12.0))
                     .text_color(p.muted)
-                    .child(format!(
-                        "{} · {}",
-                        sub,
-                        self.account_label_for_folder(&self.selected_folder)
-                    )),
+                    .child(count_label),
+            )
+            .child(div().flex_1())
+            .child(
+                div()
+                    .id("quick-filter")
+                    .cursor_pointer()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(5.0))
+                    .rounded(px(4.0))
+                    .px(px(6.0))
+                    .py(px(3.0))
+                    .hover(|s| s.bg(p.hover))
+                    .on_click(cx.listener(|app, _ev, _w, cx| {
+                        app.focus_request = Some(FieldId::Search);
+                        cx.notify();
+                    }))
+                    .child(
+                        Icon::new(KitIcon::SlidersHorizontal)
+                            .size(px(15.0))
+                            .text_color(p.fg.opacity(0.75)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(p.fg.opacity(0.78))
+                            .child("Filtro rápido"),
+                    ),
             );
-        let (status_w, sender_w, subject_w, date_w) =
+        let (status_w, subject_w, sender_w, date_w) =
             self.list_column_widths(window_width);
         let columns = div()
             .flex()
             .flex_row()
             .items_center()
             .w_full()
-            .h(px(26.0))
-            .px(px(8.0))
+            .h(px(27.0))
+            .pr(px(8.0))
             .flex_none()
-            .bg(p.sidebar.opacity(0.55))
+            .bg(p.sidebar)
             .border_t_1()
             .border_b_1()
             .border_color(p.border)
-            .child(div().flex_none().w(px(status_w)).h_full())
-            .child(self.column_header(
-                "sort-sender",
-                "Correspondente",
-                SortCol::Sender,
-                sender_w,
-                Some(ColResize::Sender),
-                &p,
-                cx,
-            ))
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(status_w))
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(7.0))
+                    .pl(px(11.0))
+                    .child(
+                        Icon::new(KitIcon::ListTree)
+                            .size(px(13.0))
+                            .text_color(p.muted),
+                    )
+                    .child(
+                        Icon::new(KitIcon::Star)
+                            .size(px(13.0))
+                            .text_color(p.muted),
+                    )
+                    .child(
+                        Icon::new(KitIcon::Clock)
+                            .size(px(13.0))
+                            .text_color(p.muted),
+                    ),
+            )
             .child(self.column_header(
                 "sort-subject",
                 "Assunto",
                 SortCol::Subject,
                 subject_w,
-                Some(ColResize::Date),
+                None,
+                &p,
+                cx,
+            ))
+            .child(self.column_header(
+                "sort-sender",
+                "Correspondentes",
+                SortCol::Sender,
+                sender_w,
+                Some(ColResize::Sender),
                 &p,
                 cx,
             ))
@@ -5580,7 +6624,7 @@ impl ByaMailApp {
                 "Data",
                 SortCol::Date,
                 date_w,
-                None,
+                Some(ColResize::Date),
                 &p,
                 cx,
             ));
@@ -5614,23 +6658,23 @@ impl ByaMailApp {
                         .text_sm()
                         .font_weight(FontWeight::MEDIUM)
                         .child(if !self.search.is_empty() {
-                            "No matches"
+                            "Nenhum resultado"
                         } else if empty_inbox {
-                            "No mail yet"
+                            "Nenhuma mensagem ainda"
                         } else {
-                            "This folder is empty"
+                            "Esta pasta está vazia"
                         }),
                 )
                 .child(
                     div()
-                        .max_w(px(260.0))
+                        .max_w(px(280.0))
                         .text_center()
                         .text_color(p.muted)
                         .text_xs()
                         .child(if !self.search.is_empty() {
-                            "Try a different search."
+                            "Tente outra pesquisa."
                         } else if empty_inbox {
-                            "New mail appears here after this account syncs. If it has never synced, check its password in Settings › Accounts."
+                            "As novas mensagens aparecem aqui depois que a conta sincronizar. Se ela nunca sincronizou, confira a senha em Configurações › Contas."
                         } else {
                             ""
                         }),
@@ -5639,7 +6683,7 @@ impl ByaMailApp {
                     d.child(div().pt_2().child(Self::action_button(
                         "empty-sync",
                         KitIcon::RefreshCw,
-                        "Sync Now",
+                        "Sincronizar agora",
                         BtnStyle::Normal,
                         true,
                         cx,
@@ -5991,6 +7035,9 @@ impl ByaMailApp {
             let _ = tx.send(PendingResult {
                 text,
                 new_mail: Vec::new(),
+                new_unread: Vec::new(),
+                sync_errors: Vec::new(),
+                synced_accounts: Vec::new(),
                 notify: false,
             });
         });
@@ -6127,6 +7174,7 @@ impl ByaMailApp {
         compact: bool,
         cx: &mut Context<Self>,
     ) -> Vec<gpui::AnyElement> {
+        let p = palette(cx);
         let msg = self.message.as_ref();
         let has = msg.is_some();
         let unread = msg.is_some_and(|m| m.is_unread());
@@ -6155,7 +7203,10 @@ impl ByaMailApp {
         let app = cx.weak_entity();
         let mut more = Button::new("rd-more")
             .xsmall()
-            .icon(Icon::new(KitIcon::Ellipsis))
+            .h(px(25.0))
+            .px(px(8.0))
+            .rounded(px(5.0))
+            .icon(Icon::new(KitIcon::Ellipsis).size(px(14.0)))
             .tooltip("Mais ações");
         if !compact {
             more = more.label("Mais");
@@ -6168,7 +7219,17 @@ impl ByaMailApp {
         let star = Button::new("rd-flag")
             .ghost()
             .xsmall()
-            .icon(Icon::new(KitIcon::Star))
+            .w(px(26.0))
+            .h(px(26.0))
+            .icon(
+                Icon::new(if flagged {
+                    KitIcon::StarFill
+                } else {
+                    KitIcon::Star
+                })
+                .size(px(17.0))
+                .text_color(if flagged { p.warning } else { p.muted }),
+            )
             .tooltip(if flagged {
                 "Remover estrela (⇧⌘L)"
             } else {
@@ -6240,7 +7301,7 @@ impl ByaMailApp {
                 .flex_1()
                 .min_w_0()
                 .min_h_0()
-                .bg(p.surface)
+                .bg(p.canvas)
                 .flex()
                 .flex_col()
                 .items_center()
@@ -6416,7 +7477,7 @@ impl ByaMailApp {
                     let remote = self
                         .remote
                         .as_ref()
-                        .filter(|r| r.folder == msg.folder && r.id == msg.id && !r.loading)
+                        .filter(|r| r.folder == msg.folder && r.id == msg.id)
                         .map(|r| &r.images);
                     let urls = html_view::select_html(
                         msg.html_body.as_deref(),
@@ -6461,8 +7522,6 @@ impl ByaMailApp {
             .w_full()
             .min_w_0()
             .gap(px(2.0))
-            .px(px(20.0))
-            .py(px(14.0))
             .text_sm()
             .text_color(p.fg)
             .line_height(px(22.0));
@@ -6627,9 +7686,9 @@ impl ByaMailApp {
         let quick_actions = self.reader_quick_actions(compact_actions, cx);
         let header_label = |text: &str| {
             div()
-                .w(px(56.0))
+                .w(px(52.0))
                 .flex_none()
-                .text_size(px(11.0))
+                .text_size(px(11.5))
                 .text_color(p.muted)
                 .child(text.to_string())
         };
@@ -6638,9 +7697,10 @@ impl ByaMailApp {
             .flex()
             .flex_col()
             .gap(px(1.0))
-            .px(px(16.0))
-            .pt(px(7.0))
-            .pb(px(8.0))
+            .px(px(18.0))
+            .pt(px(6.0))
+            .pb(px(7.0))
+            .bg(p.surface)
             .border_b_1()
             .border_color(p.border)
             .child(
@@ -6649,7 +7709,7 @@ impl ByaMailApp {
                     .flex_row()
                     .items_center()
                     .gap(px(6.0))
-                    .min_h(px(27.0))
+                    .min_h(px(28.0))
                     .child(header_label("De"))
                     .child(
                         div()
@@ -6705,12 +7765,8 @@ impl ByaMailApp {
                             .gap_2()
                             .child(
                                 div()
-                                    .rounded_md()
-                                    .px(px(6.0))
-                                    .py(px(1.0))
-                                    .text_size(px(10.0))
-                                    .bg(p.accent.opacity(0.1))
-                                    .text_color(p.accent)
+                                    .text_size(px(11.0))
+                                    .text_color(p.muted)
                                     .child(account_label),
                             )
                             .child(
@@ -6798,7 +7854,26 @@ impl ByaMailApp {
                     .min_w_0()
                     .flex_1()
                     .min_h_0()
-                    .child(body_col),
+                    .bg(p.canvas)
+                    .flex()
+                    .justify_center()
+                    .items_start()
+                    .px(px(24.0))
+                    .py(px(18.0))
+                    .child(
+                        div()
+                            .w_full()
+                            .max_w(px(760.0))
+                            .flex_none()
+                            .bg(p.surface)
+                            .border_1()
+                            .border_color(p.border)
+                            .rounded(px(6.0))
+                            .px(px(28.0))
+                            .py(px(22.0))
+                            .shadow_sm()
+                            .child(body_col),
+                    ),
             )
             .into_any_element()
     }
@@ -6813,28 +7888,42 @@ impl ByaMailApp {
         } else {
             (p.success, self.status.clone())
         };
+        let folder_label = if self.view == AppView::Mail {
+            self.folder_display_name(&self.selected_folder)
+        } else {
+            "Calendar".to_string()
+        };
         div()
             .flex()
             .flex_row()
             .items_center()
             .gap_2()
-            .px(px(14.0))
-            .h(px(26.0))
+            .px(px(12.0))
+            .h(px(23.0))
             .flex_none()
-            .bg(p.surface)
+            .bg(p.canvas)
             .border_t_1()
             .border_color(p.border)
-            .text_xs()
+            .text_size(px(11.0))
             .text_color(p.muted)
             .child(
                 div()
-                    .w(px(7.0))
-                    .h(px(7.0))
+                    .w(px(6.0))
+                    .h(px(6.0))
                     .rounded_full()
                     .flex_none()
                     .bg(dot),
             )
             .child(div().flex_1().min_w_0().truncate().child(text))
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(folder_label),
+            )
             .into_any_element()
     }
 
@@ -7432,54 +8521,152 @@ impl ByaMailApp {
             .into_any_element()
     }
 
-    /// Background-sync interval picker (Thunderbird's biff interval).
+    /// Default background-sync interval picker with "Apply to all" button.
     fn sync_interval_row(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let p = palette(cx);
         let current = self.settings.sync_interval_minutes;
-        let mut row = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_3()
-            .px(px(12.0))
-            .py(px(9.0))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(1.0))
-                    .child(div().text_sm().text_color(p.fg).child("Background sync"))
-                    .child(div().text_xs().text_color(p.muted).child("Check every account for new messages on a timer; new mail raises a desktop notification.")),
-            );
+        let has_accounts = !self.profile.accounts.is_empty();
+        let mut chips = div().flex().flex_row().flex_wrap().items_center().gap(px(6.0));
         for (minutes, label) in [
             (0u32, "Off"),
+            (1, "1 min"),
+            (2, "2 min"),
             (5, "5 min"),
             (10, "10 min"),
             (15, "15 min"),
             (30, "30 min"),
             (60, "60 min"),
         ] {
-            let id = match minutes {
-                0 => "sync-interval-off",
-                5 => "sync-interval-5",
-                10 => "sync-interval-10",
-                15 => "sync-interval-15",
-                30 => "sync-interval-30",
-                _ => "sync-interval-60",
-            };
-            row = row.child(
+            let id = SharedString::from(format!("sync-interval-{}", minutes));
+            chips = chips.child(
                 self.chip(id, label, current == minutes, cx, move |app, cx| {
                     app.set_sync_interval(minutes, cx)
                 }),
             );
         }
-        row.into_any_element()
+        chips = chips.child(
+            div().pl(px(4.0)).child(
+                self.button(
+                    "sync-interval-apply-all",
+                    "Apply to all",
+                    BtnStyle::Normal,
+                    has_accounts,
+                    cx,
+                    |app, cx| app.apply_sync_interval_to_all(cx),
+                ),
+            ),
+        );
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .px(px(12.0))
+            .py(px(9.0))
+            .rounded_lg()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.0))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(p.fg)
+                            .child("Default sync interval"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.muted)
+                            .child("Applies to every account using the default. Click \"Apply to all\" to reset custom per-account intervals to this value."),
+                    ),
+            )
+            .child(chips)
+            .into_any_element()
     }
 
-    /// General | Accounts switcher shared by the two Settings panes, so
-    /// account setup lives inside Settings instead of its own entry point.
+    fn per_account_sync_rows(&self, p: &Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let mut col = div()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .child(Self::settings_section(p, "Per-account intervals"));
+        let default_label = fmt_sync_interval(self.settings.sync_interval_minutes);
+        for acct in &self.profile.accounts {
+            let override_val = self.settings.account_sync_intervals.get(&acct.id).copied();
+            let subtitle = match override_val {
+                None => format!("Using default ({})", default_label),
+                Some(m) => format!("Custom: {}", fmt_sync_interval(m)),
+            };
+            let title = if acct.name.is_empty() || acct.name == acct.email {
+                acct.email.clone()
+            } else {
+                format!("{} ({})", acct.name, acct.email)
+            };
+            let mut chips = div().flex().flex_row().flex_wrap().items_center().gap(px(4.0));
+            let acct_id_default = acct.id.clone();
+            chips = chips.child(self.chip(
+                SharedString::from(format!("acct-sync-{}-default", acct.id)),
+                "Default",
+                override_val.is_none(),
+                cx,
+                move |app, cx| app.set_account_sync_interval(acct_id_default.clone(), None, cx),
+            ));
+            for (minutes, label) in [
+                (0u32, "Off"),
+                (1, "1m"),
+                (2, "2m"),
+                (5, "5m"),
+                (10, "10m"),
+                (15, "15m"),
+                (30, "30m"),
+                (60, "60m"),
+            ] {
+                let acct_id = acct.id.clone();
+                chips = chips.child(self.chip(
+                    SharedString::from(format!("acct-sync-{}-{}", acct.id, minutes)),
+                    label,
+                    override_val == Some(minutes),
+                    cx,
+                    move |app, cx| {
+                        app.set_account_sync_interval(acct_id.clone(), Some(minutes), cx)
+                    },
+                ));
+            }
+            col = col.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .rounded_lg()
+                    .hover(|s| s.bg(p.hover))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_baseline()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_sm()
+                                    .text_color(p.fg)
+                                    .child(title),
+                            )
+                            .child(div().text_xs().text_color(p.muted).child(subtitle)),
+                    )
+                    .child(chips),
+            );
+        }
+        col.into_any_element()
+    }
+
+    /// Segmented tab bar shared across all Settings panes.
     fn settings_tabs(&self, selected: usize, cx: &mut Context<Self>) -> gpui::AnyElement {
         use gpui_kit::component::tab::{Tab, TabBar};
         let app = cx.weak_entity();
@@ -7487,14 +8674,43 @@ impl ByaMailApp {
             .segmented()
             .selected_index(selected)
             .child(Tab::new().label("General"))
+            .child(Tab::new().label("Sync"))
+            .child(Tab::new().label("Privacy"))
+            .child(Tab::new().label("Filters & Tags"))
             .child(Tab::new().label("Accounts"))
             .on_click(move |ix, _window, cx| {
                 let ix = *ix;
                 let _ = app.update(cx, |app, cx| {
                     app.blur_fields();
-                    app.show_settings = ix == 0;
-                    app.show_accounts = ix == 1;
-                    app.set_accounts_page(accounts_view::AccountsPage::List);
+                    app.overlay_scroll
+                        .set_offset(gpui::point(px(0.0), px(0.0)));
+                    match ix {
+                        0 => {
+                            app.settings_tab = SettingsTab::General;
+                            app.show_settings = true;
+                            app.show_accounts = false;
+                        }
+                        1 => {
+                            app.settings_tab = SettingsTab::Sync;
+                            app.show_settings = true;
+                            app.show_accounts = false;
+                        }
+                        2 => {
+                            app.settings_tab = SettingsTab::Privacy;
+                            app.show_settings = true;
+                            app.show_accounts = false;
+                        }
+                        3 => {
+                            app.settings_tab = SettingsTab::FiltersTags;
+                            app.show_settings = true;
+                            app.show_accounts = false;
+                        }
+                        _ => {
+                            app.show_settings = false;
+                            app.show_accounts = true;
+                            app.set_accounts_page(accounts_view::AccountsPage::List);
+                        }
+                    }
                     cx.notify();
                 });
             })
@@ -7504,105 +8720,372 @@ impl ByaMailApp {
     fn settings_overlay(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let p = palette(cx);
         let s = &self.settings;
-        let junk_counts = {
-            let f = SpamFilter::load(&self.profile_dir);
-            (f.ham_msgs, f.spam_msgs)
+        let selected_tab = match self.settings_tab {
+            SettingsTab::General => 0,
+            SettingsTab::Sync => 1,
+            SettingsTab::Privacy => 2,
+            SettingsTab::FiltersTags => 3,
         };
-        let filter_count = {
-            let rules = bya_core::filters::load_filters(&self.profile_dir);
-            (rules.len(), rules.iter().filter(|r| r.enabled).count())
-        };
-        let mut body = div().flex().flex_col().gap_2().p_5();
-        body = body
-            .child(div().pb_2().child(self.settings_tabs(0, cx)))
-            .child(Self::settings_section(&p, "Appearance"))
-            .child(
-                div().flex().flex_row().items_center().gap_3().px(px(12.0)).py(px(9.0))
-                    .child(div().flex_1().min_w_0().flex().flex_col().gap(px(1.0))
-                        .child(div().text_sm().text_color(p.fg).child("Theme"))
-                        .child(div().text_xs().text_color(p.muted).child("System follows your OS appearance; Light uses soft daylight tones; Dark uses night tones.")))
-                    .child(self.chip("theme-system", "System", s.theme == ThemePref::System, cx, |app, cx| app.set_theme_pref(ThemePref::System, cx)))
-                    .child(self.chip("theme-light", "Light", s.theme == ThemePref::Light, cx, |app, cx| app.set_theme_pref(ThemePref::Light, cx)))
-                    .child(self.chip("theme-dark", "Dark", s.theme == ThemePref::Dark, cx, |app, cx| app.set_theme_pref(ThemePref::Dark, cx))),
-            )
-            .child(Self::settings_section(&p, "General"))
-            .child(self.toggle_row("set-mark-read", "Mark messages as read when opened", "Selecting a message clears its unread flag.", s.mark_read_on_open, cx, |app, _cx| {
-                app.settings.mark_read_on_open = !app.settings.mark_read_on_open;
-                app.save_settings();
-            }))
-            .child(self.toggle_row("set-confirm-delete", "Confirm before deleting", "Ask for confirmation before a message is moved to Trash.", s.confirm_delete, cx, |app, _cx| {
-                app.settings.confirm_delete = !app.settings.confirm_delete;
-                app.save_settings();
-            }))
-            .child(self.toggle_row("set-auto-sync", "Sync on startup", "Get Messages runs once when the app opens.", s.auto_sync_on_startup, cx, |app, _cx| {
-                app.settings.auto_sync_on_startup = !app.settings.auto_sync_on_startup;
-                if app.settings.auto_sync_on_startup {
-                    app.auto_sync_done = false;
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_5()
+            .child(div().pb_2().child(self.settings_tabs(selected_tab, cx)));
+
+        match self.settings_tab {
+            SettingsTab::General => {
+                body = body
+                    .child(Self::settings_section(&p, "Appearance"))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_3()
+                            .px(px(12.0))
+                            .py(px(9.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(1.0))
+                                    .child(div().text_sm().text_color(p.fg).child("Theme"))
+                                    .child(
+                                        div().text_xs().text_color(p.muted).child(
+                                            "System follows your OS appearance; Light uses soft daylight tones; Dark uses night tones.",
+                                        ),
+                                    ),
+                            )
+                            .child(self.chip("theme-system", "System", s.theme == ThemePref::System, cx, |app, cx| app.set_theme_pref(ThemePref::System, cx)))
+                            .child(self.chip("theme-light", "Light", s.theme == ThemePref::Light, cx, |app, cx| app.set_theme_pref(ThemePref::Light, cx)))
+                            .child(self.chip("theme-dark", "Dark", s.theme == ThemePref::Dark, cx, |app, cx| app.set_theme_pref(ThemePref::Dark, cx))),
+                    )
+                    .child(Self::settings_section(&p, "Reading & list"))
+                    .child(self.toggle_row(
+                        "set-mark-read",
+                        "Mark messages as read when opened",
+                        "Selecting a message clears its unread flag.",
+                        s.mark_read_on_open,
+                        cx,
+                        |app, _cx| {
+                            app.settings.mark_read_on_open = !app.settings.mark_read_on_open;
+                            if !app.settings.mark_read_on_open {
+                                app.mark_read_gen += 1;
+                                app.pending_mark_read = None;
+                            }
+                            app.save_settings();
+                        },
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_3()
+                            .px(px(12.0))
+                            .py(px(9.0))
+                            .when(!s.mark_read_on_open, |d| d.opacity(0.5))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(1.0))
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .text_color(p.fg)
+                                            .child("Mark as read delay"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.muted)
+                                            .child("Wait before clearing the unread flag while viewing a message."),
+                                    ),
+                            )
+                            .child(self.chip("read-delay-0", "Immediate", s.mark_read_delay_secs == 0, cx, |app, _cx| {
+                                app.settings.mark_read_delay_secs = 0;
+                                app.save_settings();
+                            }))
+                            .child(self.chip("read-delay-2", "2 s", s.mark_read_delay_secs == 2, cx, |app, _cx| {
+                                app.settings.mark_read_delay_secs = 2;
+                                app.save_settings();
+                            }))
+                            .child(self.chip("read-delay-5", "5 s", s.mark_read_delay_secs == 5, cx, |app, _cx| {
+                                app.settings.mark_read_delay_secs = 5;
+                                app.save_settings();
+                            })),
+                    )
+                    .child(self.toggle_row(
+                        "set-threaded",
+                        "Threaded view",
+                        "Group replies into conversation threads in the message list.",
+                        s.threaded,
+                        cx,
+                        |app, _cx| {
+                            app.toggle_threaded();
+                            app.scroll_to_selected();
+                        },
+                    ))
+                    .child(self.toggle_row(
+                        "set-confirm-delete",
+                        "Confirm before deleting",
+                        "Ask for confirmation before a message is moved to Trash.",
+                        s.confirm_delete,
+                        cx,
+                        |app, _cx| {
+                            app.settings.confirm_delete = !app.settings.confirm_delete;
+                            app.save_settings();
+                        },
+                    ))
+                    .child(self.toggle_row(
+                        "set-body-plain",
+                        "Show HTML mail as plain text",
+                        "Thunderbird's Plain Text body view: ignore the HTML part of multipart mail. Plain-text-only mail is unchanged.",
+                        s.body_as_plain_text,
+                        cx,
+                        |app, _cx| {
+                            app.settings.body_as_plain_text = !app.settings.body_as_plain_text;
+                            app.reading_cache = None;
+                            app.save_settings();
+                        },
+                    ))
+                    .child(self.toggle_row(
+                        "set-html-default",
+                        "Show HTML source by default",
+                        "Expand the HTML source block in the reading pane.",
+                        s.show_html_default,
+                        cx,
+                        |app, _cx| {
+                            app.settings.show_html_default = !app.settings.show_html_default;
+                            app.show_html_source = app.settings.show_html_default;
+                            app.save_settings();
+                        },
+                    ))
+                    .child(div().h(px(1.0)).bg(p.border).my(px(6.0)))
+                    .child(Self::settings_section(&p, "Profile"))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_3()
+                            .px(px(10.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_sm()
+                                    .text_color(p.muted)
+                                    .child(self.profile_dir.display().to_string()),
+                            )
+                            .child(self.button("set-about", "About Bya Mail…", BtnStyle::Quiet, true, cx, |app, _cx| {
+                                app.show_settings = false;
+                                app.show_about = true;
+                            })),
+                    );
+            }
+            SettingsTab::Sync => {
+                body = body
+                    .child(Self::settings_section(&p, "Sync & Notifications"))
+                    .child(self.toggle_row(
+                        "set-auto-sync",
+                        "Sync on startup",
+                        "Get Messages runs once when the app opens.",
+                        s.auto_sync_on_startup,
+                        cx,
+                        |app, _cx| {
+                            app.settings.auto_sync_on_startup = !app.settings.auto_sync_on_startup;
+                            if app.settings.auto_sync_on_startup {
+                                app.auto_sync_done = false;
+                            }
+                            app.save_settings();
+                        },
+                    ))
+                    .child(self.toggle_row(
+                        "set-idle-watch",
+                        "Push mail (IMAP IDLE)",
+                        "Watch INBOX with IMAP IDLE and sync automatically when new mail arrives. Takes effect immediately.",
+                        s.idle_watch_enabled,
+                        cx,
+                        |app, _cx| {
+                            app.settings.idle_watch_enabled = !app.settings.idle_watch_enabled;
+                            if app.settings.idle_watch_enabled {
+                                app.start_idle_watcher();
+                            } else {
+                                if let Some(stop) = app.idle_stop.take() {
+                                    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                                }
+                                app.idle_rx = None;
+                                app.pending_idle_accounts.clear();
+                            }
+                            app.save_settings();
+                        },
+                    ))
+                    .child(self.toggle_row(
+                        "set-desktop-notifications",
+                        "Desktop notifications",
+                        "Show a notification when background sync, startup sync, or IMAP IDLE finds new mail.",
+                        s.desktop_notifications_enabled,
+                        cx,
+                        |app, _cx| {
+                            app.settings.desktop_notifications_enabled =
+                                !app.settings.desktop_notifications_enabled;
+                            app.save_settings();
+                        },
+                    ))
+                    .child(div().h(px(1.0)).bg(p.border).my(px(4.0)))
+                    .child(self.sync_interval_row(cx));
+                if !self.profile.accounts.is_empty() {
+                    body = body
+                        .child(div().h(px(1.0)).bg(p.border).my(px(4.0)))
+                        .child(self.per_account_sync_rows(&p, cx));
                 }
-                app.save_settings();
-            }))
-            .child(self.sync_interval_row(cx))
-            .child(self.toggle_row("set-html-default", "Show HTML source by default", "Expand the HTML source block in the reading pane.", s.show_html_default, cx, |app, _cx| {
-                app.settings.show_html_default = !app.settings.show_html_default;
-                app.show_html_source = app.settings.show_html_default;
-                app.save_settings();
-            }))
-            .child(self.toggle_row("set-body-plain", "Show HTML mail as plain text", "Thunderbird's Plain Text body view: ignore the HTML part of multipart mail. Plain-text-only mail is unchanged.", s.body_as_plain_text, cx, |app, _cx| {
-                app.settings.body_as_plain_text = !app.settings.body_as_plain_text;
-                app.reading_cache = None;
-                app.save_settings();
-            }))
-            .child(Self::settings_section(&p, "Message filters"))
-            .child(
-                div().flex().flex_row().items_center().gap_3().px(px(12.0)).py(px(9.0))
-                    .child(div().flex_1().min_w_0().flex().flex_col().gap(px(1.0))
-                        .child(div().text_sm().text_color(p.fg).child(match filter_count {
-                            (0, _) => "No filters".to_string(),
-                            (n, on) => format!("{} filter(s), {} enabled", n, on),
-                        }))
-                        .child(div().text_xs().text_color(p.muted).child("Sort new Inbox mail automatically: move, tag, mark read, star, junk or delete messages that match your rules.")))
-                    .child(self.button("set-filters", "Edit Filters…", BtnStyle::Normal, true, cx, |app, _cx| {
-                        app.show_settings = false;
-                        app.open_filters();
-                    })),
-            )
-            .child(self.tag_settings(&p, cx))
-            .child(Self::settings_section(&p, "Junk filtering"))
-            .child(self.toggle_row("set-junk-filter", "Filter junk mail automatically", "Adaptive filter on new mail: messages scoring 90%+ spam move to Junk. Needs ~100 Junk and ~100 Not-Junk marks to activate; address-book senders are never junked.", s.junk_filter_enabled, cx, |app, _cx| {
-                app.settings.junk_filter_enabled = !app.settings.junk_filter_enabled;
-                app.save_settings();
-            }))
-            .child(self.toggle_row("set-idle-watch", "Push mail (IMAP IDLE)", "Watch INBOX with IMAP IDLE and sync automatically when new mail arrives. Takes effect immediately.", s.idle_watch_enabled, cx, |app, _cx| {
-                app.settings.idle_watch_enabled = !app.settings.idle_watch_enabled;
-                if app.settings.idle_watch_enabled {
-                    app.start_idle_watcher();
-                } else {
-                    app.idle_rx = None;
-                }
-                app.save_settings();
-            }))
-            .child(
-                div().flex().flex_row().items_center().gap_3().px(px(12.0)).py(px(9.0))
-                    .child(div().flex_1().min_w_0().flex().flex_col().gap(px(1.0))
-                        .child(div().text_sm().text_color(p.fg).child("Junk training data"))
-                        .child(div().text_xs().text_color(p.muted).child(format!("{} ham / {} spam messages trained.", junk_counts.0, junk_counts.1))))
-                    .child(self.button("set-junk-reset", "Reset…", BtnStyle::Normal, true, cx, |app, _cx| {
-                        let mut filter = SpamFilter::load(&app.profile_dir);
-                        filter.reset();
-                        let _ = filter.save(&app.profile_dir);
-                        app.set_status("Junk training data reset");
-                    })),
-            )
-            .child(div().h(px(1.0)).bg(p.border).my(px(6.0)))
-            .child(Self::settings_section(&p, "Profile"))
-            .child(
-                div().flex().flex_row().items_center().gap_3().px(px(10.0))
-                    .child(div().flex_1().min_w_0().truncate().text_sm().text_color(p.muted).child(self.profile_dir.display().to_string()))
-                    .child(self.button("set-about", "About Bya Mail…", BtnStyle::Quiet, true, cx, |app, _cx| {
-                        app.show_settings = false;
-                        app.show_about = true;
-                    })),
-            );
+            }
+            SettingsTab::Privacy => {
+                let junk_counts = {
+                    let f = SpamFilter::load(&self.profile_dir);
+                    (f.ham_msgs, f.spam_msgs)
+                };
+                body = body
+                    .child(Self::settings_section(&p, "Remote images"))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_3()
+                            .px(px(12.0))
+                            .py(px(9.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(1.0))
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .text_color(p.fg)
+                                            .child("Load remote images in HTML mail"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.muted)
+                                            .child("Always load displays images immediately without cookies or Referer. Switch to Always ask to block them until you click Load."),
+                                    ),
+                            )
+                            .child(self.chip("remote-img-always", "Always load", s.auto_load_remote_images, cx, |app, cx| {
+                                app.settings.auto_load_remote_images = true;
+                                app.save_settings();
+                                app.maybe_auto_load_remote_images(cx);
+                            }))
+                            .child(self.chip("remote-img-ask", "Always ask", !s.auto_load_remote_images, cx, |app, _cx| {
+                                app.settings.auto_load_remote_images = false;
+                                app.save_settings();
+                            })),
+                    )
+                    .child(div().h(px(1.0)).bg(p.border).my(px(4.0)))
+                    .child(Self::settings_section(&p, "Junk filtering"))
+                    .child(self.toggle_row(
+                        "set-junk-filter",
+                        "Filter junk mail automatically",
+                        "Adaptive filter on new mail: messages scoring 90%+ spam move to Junk. Needs ~100 Junk and ~100 Not-Junk marks to activate; address-book senders are never junked.",
+                        s.junk_filter_enabled,
+                        cx,
+                        |app, _cx| {
+                            app.settings.junk_filter_enabled = !app.settings.junk_filter_enabled;
+                            app.save_settings();
+                        },
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_3()
+                            .px(px(12.0))
+                            .py(px(9.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(1.0))
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .text_color(p.fg)
+                                            .child("Junk training data"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.muted)
+                                            .child(format!(
+                                                "{} ham / {} spam messages trained.",
+                                                junk_counts.0, junk_counts.1
+                                            )),
+                                    ),
+                            )
+                            .child(self.button("set-junk-reset", "Reset…", BtnStyle::Normal, true, cx, |app, _cx| {
+                                let mut filter = SpamFilter::load(&app.profile_dir);
+                                filter.reset();
+                                let _ = filter.save(&app.profile_dir);
+                                app.set_status("Junk training data reset");
+                            })),
+                    );
+            }
+            SettingsTab::FiltersTags => {
+                let filter_count = {
+                    let rules = bya_core::filters::load_filters(&self.profile_dir);
+                    (rules.len(), rules.iter().filter(|r| r.enabled).count())
+                };
+                body = body
+                    .child(Self::settings_section(&p, "Message filters"))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_3()
+                            .px(px(12.0))
+                            .py(px(9.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(1.0))
+                                    .child(div().text_sm().text_color(p.fg).child(match filter_count {
+                                        (0, _) => "No filters".to_string(),
+                                        (n, on) => format!("{} filter(s), {} enabled", n, on),
+                                    }))
+                                    .child(
+                                        div().text_xs().text_color(p.muted).child(
+                                            "Sort new Inbox mail automatically: move, tag, mark read, star, junk or delete messages that match your rules.",
+                                        ),
+                                    ),
+                            )
+                            .child(self.button("set-filters", "Edit Filters…", BtnStyle::Normal, true, cx, |app, _cx| {
+                                app.show_settings = false;
+                                app.open_filters();
+                            })),
+                    )
+                    .child(div().h(px(1.0)).bg(p.border).my(px(4.0)))
+                    .child(self.tag_settings(&p, cx));
+            }
+        }
         self.overlay_shell(
             "Settings",
             SETTINGS_W,
@@ -7824,6 +9307,9 @@ impl Render for ByaMailApp {
             None => self.compose_baseline = None,
             _ => {}
         }
+        if let Some((folder, id)) = self.pending_mark_read.take() {
+            self.schedule_mark_read(folder, id, cx);
+        }
         if self.push_requested && self.first_frame_rendered {
             self.push_requested = false;
             self.schedule_push(cx);
@@ -7901,7 +9387,6 @@ impl Render for ByaMailApp {
                 .flex_1()
                 .min_w_0()
                 .min_h_0()
-                .child(self.toolbar(cx))
                 .child(
                     div()
                         .flex()
@@ -7916,6 +9401,9 @@ impl Render for ByaMailApp {
                 .into_any_element(),
             AppView::Calendar => self.calendar_view(cx),
         };
+        if self.view == AppView::Mail {
+            self.maybe_auto_load_remote_images(cx);
+        }
         let main = match self.view {
             AppView::Mail => div()
                 .flex()
@@ -7984,27 +9472,31 @@ impl Render for ByaMailApp {
                                 which,
                                 start_x,
                                 start_w,
+                                aux_w,
                             }) => {
                                 let dx = event.position.x.as_f32() - start_x;
-                                let (_, sender_w, subject_w, date_w) =
+                                let (_, subject_w, sender_w, date_w) =
                                     app.list_column_widths(vw);
                                 let available = sender_w + subject_w + date_w;
                                 match which {
                                     ColResize::Sender => {
-                                        let max = (available
+                                        // Handle on the subject/sender boundary:
+                                        // dragging right grows subject, shrinks sender.
+                                        let max_sender = (available
                                             - date_w.max(MIN_DATE_COL_W)
                                             - MIN_SUBJECT_COL_W)
                                             .max(MIN_SENDER_COL_W);
-                                        app.col_sender_w =
-                                            (start_w + dx).clamp(MIN_SENDER_COL_W, max);
+                                        app.col_sender_w = (start_w - dx)
+                                            .clamp(MIN_SENDER_COL_W, max_sender);
                                     }
                                     ColResize::Date => {
-                                        let max = (available
-                                            - sender_w.max(MIN_SENDER_COL_W)
-                                            - MIN_SUBJECT_COL_W)
-                                            .max(MIN_DATE_COL_W);
-                                        app.col_date_w =
-                                            (start_w - dx).clamp(MIN_DATE_COL_W, max);
+                                        // Handle on the sender/date boundary:
+                                        // dragging right grows sender, shrinks date.
+                                        let min_dx = MIN_SENDER_COL_W - aux_w;
+                                        let max_dx = start_w - MIN_DATE_COL_W;
+                                        let dx = dx.clamp(min_dx.min(max_dx), max_dx.max(min_dx));
+                                        app.col_sender_w = (aux_w + dx).max(MIN_SENDER_COL_W);
+                                        app.col_date_w = (start_w - dx).max(MIN_DATE_COL_W);
                                     }
                                 }
                             }
@@ -8083,12 +9575,19 @@ fn new_mail_notification(new_mail: &[(String, usize)]) -> (String, String) {
     };
     let body = if new_mail.len() == 1 {
         new_mail[0].0.clone()
-    } else {
+    } else if new_mail.len() <= 3 {
         new_mail
             .iter()
             .map(|(account, n)| format!("{account}: {n}"))
             .collect::<Vec<_>>()
             .join(" · ")
+    } else {
+        let head = new_mail[..3]
+            .iter()
+            .map(|(account, n)| format!("{account}: {n}"))
+            .collect::<Vec<_>>()
+            .join(" · ");
+        format!("{head} · +{} more", new_mail.len() - 3)
     };
     (title, body)
 }
@@ -8349,10 +9848,13 @@ mod macos {
             if req_cls.is_null() {
                 return;
             }
+            static NOTIF_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+            let seq = NOTIF_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let notif_id = format!("bya-new-mail-{}-{seq}", std::process::id());
             let request = (o.send3)(
                 req_cls,
                 o.sel(b"requestWithIdentifier:content:trigger:\0"),
-                o.ns_string("bya-new-mail"),
+                o.ns_string(&notif_id),
                 content,
                 std::ptr::null_mut(),
             );
@@ -8535,7 +10037,7 @@ mod tests {
     #[test]
     fn date_friendly_formats() {
         assert_eq!(date_friendly(None), "");
-        assert_eq!(date_friendly_local(Some(0)), "1970-01-01 00:00");
+        assert_eq!(date_friendly_local(Some(0)), "01/01/1970, 00:00");
         let now = today_days() * 86400 + 13 * 3600 + 5 * 60;
         assert_eq!(date_friendly_local(Some(now)), "13:05");
     }
@@ -8660,15 +10162,24 @@ mod tests {
         assert!(s.junk_filter_enabled);
         // Background sync defaults off for pre-biff settings files.
         assert_eq!(s.sync_interval_minutes, 0);
+        // New settings defaults for old settings.json files.
+        assert!(s.auto_load_remote_images);
+        assert!(s.desktop_notifications_enabled);
+        assert_eq!(s.mark_read_delay_secs, 0);
+        assert!(s.account_sync_intervals.is_empty());
     }
 
     #[test]
     fn sync_interval_parses() {
         let s: GuiSettings = serde_json::from_str(
-            r#"{"mark_read_on_open":true,"confirm_delete":true,"auto_sync_on_startup":false,"show_html_default":false,"sync_interval_minutes":10}"#,
+            r#"{"mark_read_on_open":true,"confirm_delete":true,"auto_sync_on_startup":false,"show_html_default":false,"sync_interval_minutes":10,"auto_load_remote_images":false,"desktop_notifications_enabled":false,"mark_read_delay_secs":2,"account_sync_intervals":{"work":5}}"#,
         )
         .unwrap();
         assert_eq!(s.sync_interval_minutes, 10);
+        assert!(!s.auto_load_remote_images);
+        assert!(!s.desktop_notifications_enabled);
+        assert_eq!(s.mark_read_delay_secs, 2);
+        assert_eq!(s.account_sync_intervals.get("work"), Some(&5));
     }
 
     #[test]
@@ -8718,6 +10229,19 @@ mod tests {
     }
 
     #[test]
+    fn domain_filter_matches_exact_domains() {
+        assert!(DomainFilter::Gmail.matches_email("4inmaster@gmail.com"));
+        assert!(!DomainFilter::FourInMaster.matches_email("4inmaster@gmail.com"));
+        assert!(DomainFilter::FourInMaster.matches_email("SAC@4inmaster.com"));
+        assert!(DomainFilter::FourInMaster.matches_email("Financeiro@4inmaster.com.br"));
+        assert!(DomainFilter::EmissorGratis.matches_email("info@emissor.gratis"));
+        assert!(DomainFilter::BusinessClinic.matches_email("alex@businessclinic.com.br"));
+        assert!(DomainFilter::Bya.matches_email("contato@bya.ia.br"));
+        assert!(!DomainFilter::Bya.matches_email("comercial@bkp.ia.br"));
+        assert!(!DomainFilter::Gmail.matches_email("no-at-sign"));
+    }
+
+    #[test]
     fn new_mail_notification_text() {
         let (title, body) = new_mail_notification(&[("alice@gmail.com".to_string(), 3usize)]);
         assert_eq!(title, "Bya Mail — 3 new messages");
@@ -8733,5 +10257,15 @@ mod tests {
         ]);
         assert_eq!(title, "Bya Mail — 3 new messages");
         assert_eq!(body, "a@x.com: 2 · b@y.com: 1");
+
+        let (title, body) = new_mail_notification(&[
+            ("Work".to_string(), 2usize),
+            ("Personal".to_string(), 1usize),
+            ("Sales".to_string(), 4usize),
+            ("Support".to_string(), 1usize),
+            ("Billing".to_string(), 3usize),
+        ]);
+        assert_eq!(title, "Bya Mail — 11 new messages");
+        assert_eq!(body, "Work: 2 · Personal: 1 · Sales: 4 · +2 more");
     }
 }

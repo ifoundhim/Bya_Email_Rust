@@ -19,7 +19,8 @@
 use bya_core::*;
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
+use std::time::Duration;
 
 pub mod caldav;
 pub mod oauth;
@@ -312,15 +313,48 @@ fn starttls_handshake<S: io::BufRead + Write>(
 type ConnectedStream = (Box<dyn Io>, Option<Vec<String>>);
 
 fn connect_stream(cfg: &ServerConfig, kind: ProtoKind) -> ProtoResult<ConnectedStream> {
-    connect_stream_tls(cfg, kind, None)
+    connect_stream_tls(cfg, kind, None, None)
+}
+
+fn connect_stream_timeout(
+    cfg: &ServerConfig,
+    kind: ProtoKind,
+    timeout: Duration,
+) -> ProtoResult<ConnectedStream> {
+    connect_stream_tls(cfg, kind, None, Some(timeout))
+}
+
+fn tcp_connect_timeout(host: &str, port: u16, timeout: Duration) -> io::Result<TcpStream> {
+    let addrs = (host, port).to_socket_addrs()?;
+    let mut last_err = None;
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, timeout) {
+            Ok(stream) => return Ok(stream),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::AddrNotAvailable,
+            format!("could not resolve {host}:{port}"),
+        )
+    }))
 }
 
 fn connect_stream_tls(
     cfg: &ServerConfig,
     kind: ProtoKind,
     tls_config: Option<std::sync::Arc<rustls::ClientConfig>>,
+    timeout: Option<Duration>,
 ) -> ProtoResult<ConnectedStream> {
-    let stream = TcpStream::connect((cfg.host.as_str(), cfg.port))?;
+    let stream = match timeout {
+        Some(t) => tcp_connect_timeout(&cfg.host, cfg.port, t)?,
+        None => TcpStream::connect((cfg.host.as_str(), cfg.port))?,
+    };
+    if let Some(t) = timeout {
+        stream.set_read_timeout(Some(t))?;
+        stream.set_write_timeout(Some(t))?;
+    }
     match cfg.security {
         Security::Tls => {
             let connector = native_tls::TlsConnector::new()?;
@@ -351,9 +385,22 @@ pub fn connect_imap(cfg: &ServerConfig) -> ProtoResult<ImapClient> {
     ImapClient::new_with_greeting(stream, greeting.and_then(|g| g.into_iter().next()))
 }
 
+/// Like [`connect_imap`], with connect/read/write timeouts — used by
+/// connection health checks so a dead host cannot hang the UI.
+pub fn connect_imap_timeout(cfg: &ServerConfig, timeout: Duration) -> ProtoResult<ImapClient> {
+    let (stream, greeting) = connect_stream_timeout(cfg, ProtoKind::Imap, timeout)?;
+    ImapClient::new_with_greeting(stream, greeting.and_then(|g| g.into_iter().next()))
+}
+
 /// Connect a POP3 client per `cfg`.
 pub fn connect_pop3(cfg: &ServerConfig) -> ProtoResult<Pop3Client> {
     let (stream, greeting) = connect_stream(cfg, ProtoKind::Pop3)?;
+    Pop3Client::new_with_greeting(stream, greeting.and_then(|g| g.into_iter().next()))
+}
+
+/// Like [`connect_pop3`], with connect/read/write timeouts.
+pub fn connect_pop3_timeout(cfg: &ServerConfig, timeout: Duration) -> ProtoResult<Pop3Client> {
+    let (stream, greeting) = connect_stream_timeout(cfg, ProtoKind::Pop3, timeout)?;
     Pop3Client::new_with_greeting(stream, greeting.and_then(|g| g.into_iter().next()))
 }
 
@@ -361,6 +408,12 @@ pub fn connect_pop3(cfg: &ServerConfig) -> ProtoResult<Pop3Client> {
 /// or `start_tls` was already applied when security is `starttls`).
 pub fn connect_smtp(cfg: &ServerConfig) -> ProtoResult<SmtpClient> {
     let (stream, greeting) = connect_stream(cfg, ProtoKind::Smtp)?;
+    SmtpClient::new_with_greeting(stream, greeting)
+}
+
+/// Like [`connect_smtp`], with connect/read/write timeouts.
+pub fn connect_smtp_timeout(cfg: &ServerConfig, timeout: Duration) -> ProtoResult<SmtpClient> {
+    let (stream, greeting) = connect_stream_timeout(cfg, ProtoKind::Smtp, timeout)?;
     SmtpClient::new_with_greeting(stream, greeting)
 }
 
@@ -2100,7 +2153,7 @@ mod tests {
             tls.flush().unwrap();
         });
         let (stream, greeting) =
-            connect_stream_tls(&starttls_cfg(port), ProtoKind::Imap, Some(client_cfg)).unwrap();
+            connect_stream_tls(&starttls_cfg(port), ProtoKind::Imap, Some(client_cfg), None).unwrap();
         let mut c =
             ImapClient::new_with_greeting(stream, greeting.and_then(|g| g.into_iter().next()))
                 .unwrap();
@@ -2141,7 +2194,7 @@ mod tests {
             tls.flush().unwrap();
         });
         let (stream, greeting) =
-            connect_stream_tls(&starttls_cfg(port), ProtoKind::Pop3, Some(client_cfg)).unwrap();
+            connect_stream_tls(&starttls_cfg(port), ProtoKind::Pop3, Some(client_cfg), None).unwrap();
         let mut c =
             Pop3Client::new_with_greeting(stream, greeting.and_then(|g| g.into_iter().next()))
                 .unwrap();

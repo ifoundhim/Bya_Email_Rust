@@ -310,6 +310,8 @@ impl ByaMailApp {
         self.blur_fields();
         self.tag_defs = TagSet::load(&self.profile_dir);
         self.new_tag_color = unused_color(&self.tag_defs).to_string();
+        self.settings_tab = SettingsTab::FiltersTags;
+        self.show_accounts = false;
         self.show_settings = true;
     }
 

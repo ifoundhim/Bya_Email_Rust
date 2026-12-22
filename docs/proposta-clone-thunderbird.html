@@ -1,0 +1,587 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<title>Bya Mail — Proposta visual: clone do Thunderbird (Mozilla) claro</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { width: 1600px; height: 1000px; overflow: hidden; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, Arial, sans-serif;
+    font-size: 13px; color: #15141a; background: #ffffff;
+    -webkit-font-smoothing: antialiased; text-rendering: optimizeLegibility;
+  }
+  svg { display: block; flex: none; }
+
+  /* ── Janela / titlebar ─────────────────────────────────────────── */
+  .window { width: 1600px; height: 1000px; display: flex; flex-direction: column; background: #fff; }
+  .titlebar {
+    height: 44px; flex: none; position: relative; background: #eeeef2;
+    border-bottom: 1px solid #d3d3da; display: flex; align-items: center;
+  }
+  .traffic { display: flex; gap: 8px; padding-left: 16px; }
+  .traffic span { width: 12px; height: 12px; border-radius: 50%; display: block; }
+  .traffic span:nth-child(1) { background: #ff5f57; }
+  .traffic span:nth-child(2) { background: #febc2e; }
+  .traffic span:nth-child(3) { background: #28c840; }
+  .global-search {
+    position: absolute; left: 50%; transform: translateX(-50%);
+    width: 720px; height: 28px; background: #fff; border: 1px solid #b9b9c3;
+    border-radius: 6px; display: flex; align-items: center; padding: 0 8px 0 10px;
+    box-shadow: 0 1px 1px rgba(20,20,30,.04);
+  }
+  .global-search .ph { color: #6a6a76; font-size: 12.5px; }
+  .global-search .keys { display: flex; gap: 4px; margin-left: 8px; }
+  .global-search .key {
+    width: 17px; height: 17px; border: 1px solid #c6c6cf; border-radius: 3px;
+    background: #f4f4f7; color: #4b4b56; font-size: 10px; line-height: 15px;
+    text-align: center; font-weight: 500;
+  }
+  .global-search .spacer { flex: 1; }
+  .global-search .mag { color: #3a3a44; }
+  .hamburger { margin-left: auto; margin-right: 16px; color: #33333d; }
+
+  /* ── Corpo: rail + pastas + conteúdo ───────────────────────────── */
+  .body { flex: 1; display: flex; min-height: 0; }
+
+  .spaces {
+    width: 46px; flex: none; background: #f4f4f7; border-right: 1px solid #d6d6dd;
+    display: flex; flex-direction: column; align-items: center; padding: 10px 0 8px;
+  }
+  .space-item {
+    width: 34px; height: 34px; border-radius: 8px; display: flex; align-items: center;
+    justify-content: center; color: #555562; margin-bottom: 7px;
+  }
+  .space-item.active { background: #0b66e4; color: #fff; box-shadow: 0 1px 2px rgba(11,102,228,.35); }
+  .spaces .grow { flex: 1; }
+  .spaces .bottom { color: #555562; margin-top: 5px; }
+
+  .folders {
+    width: 286px; flex: none; background: #fbfbfd; border-right: 1px solid #d3d3da;
+    display: flex; flex-direction: column; padding: 8px 0 0; overflow: hidden;
+  }
+  .compose-row { display: flex; align-items: center; gap: 6px; padding: 0 10px 8px; }
+  .new-msg {
+    width: 186px; height: 30px; border-radius: 5px; background: #0b63e2; color: #fff;
+    display: flex; align-items: center; justify-content: center; gap: 7px;
+    font-size: 13px; font-weight: 600; letter-spacing: -.05px;
+    box-shadow: 0 1px 1px rgba(10,60,140,.18);
+  }
+  .more-btn { width: 30px; height: 30px; display: flex; align-items: center; justify-content: center; color: #4b4b56; }
+
+  .account { margin-top: 1px; }
+  .account + .account { border-top: 1px solid #e1e1e7; margin-top: 6px; padding-top: 5px; }
+  .acct-head {
+    height: 27px; display: flex; align-items: center; gap: 5px; padding: 0 9px;
+    font-size: 13px; font-weight: 600; color: #15141a; white-space: nowrap; overflow: hidden;
+  }
+  .acct-head .chev { color: #4d4d58; margin-right: 1px; }
+  .acct-head .name { overflow: hidden; text-overflow: ellipsis; }
+  .acct-head .badge {
+    margin-left: auto; background: #0b66e4; color: #fff; font-size: 10.5px; font-weight: 700;
+    border-radius: 8px; padding: 1px 6px; min-width: 22px; text-align: center;
+  }
+  .folder-row {
+    height: 25px; display: flex; align-items: center; gap: 7px; margin: 0 4px; padding: 0 7px 0 29px;
+    border-radius: 4px; font-size: 12.5px; color: #1b1b22; white-space: nowrap;
+  }
+  .folder-row .label { overflow: hidden; text-overflow: ellipsis; }
+  .folder-row .count { margin-left: auto; font-size: 11px; color: #5e5e6a; padding-left: 8px; font-variant-numeric: tabular-nums; }
+  .folder-row.selected { background: #cfe0f7; }
+  .folder-row.selected .count {
+    background: #0b66e4; color: #fff; border-radius: 8px; padding: 1px 7px; font-weight: 600;
+  }
+  .folder-row.muted { color: #5b5b66; }
+
+  /* ── Área direita: lista em cima, leitor embaixo ───────────────── */
+  .content { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+  .list-pane { height: 386px; flex: none; background: #fff; display: flex; flex-direction: column; min-height: 0; }
+  .list-title {
+    height: 39px; flex: none; display: flex; align-items: center; padding: 0 12px 0 14px;
+  }
+  .list-title h1 { font-size: 17px; font-weight: 700; letter-spacing: -.15px; }
+  .list-title .total { font-size: 12px; color: #5b5b66; margin-left: 9px; }
+  .quick-filter {
+    margin-left: auto; display: flex; align-items: center; gap: 5px;
+    font-size: 12.5px; color: #44444f;
+  }
+  .quick-filter .sliders { color: #3d3d48; }
+
+  .list-columns {
+    height: 27px; flex: none; display: grid; grid-template-columns: 82px minmax(0,1fr) 330px 132px;
+    align-items: center; border-top: 1px solid #e4e4ea; border-bottom: 1px solid #d9d9e0;
+    background: #fbfbfd; font-size: 11.5px; color: #44444f; padding-right: 8px;
+  }
+  .list-columns .left-icons { display: flex; align-items: center; gap: 7px; padding-left: 11px; color: #4a4a55; }
+  .list-columns .col { display: flex; align-items: center; gap: 4px; }
+  .list-columns .sort { color: #4a4a55; margin-left: 3px; }
+  .list-columns .date { justify-content: flex-start; gap: 5px; padding-left: 4px; }
+  .list-columns .date .chev { margin-left: auto; margin-right: 4px; }
+
+  .rows { flex: 1; overflow: hidden; }
+  .msg-row {
+    height: 26px; display: grid; grid-template-columns: 82px minmax(0,1fr) 330px 132px;
+    align-items: center; padding-right: 8px; white-space: nowrap;
+  }
+  .msg-row .marks { display: flex; align-items: center; gap: 6px; padding-left: 10px; }
+  .msg-row .subject, .msg-row .from { overflow: hidden; text-overflow: ellipsis; padding-right: 14px; font-size: 12.5px; }
+  .msg-row .date {
+    display: flex; align-items: center; gap: 4px; font-size: 11.5px; color: #5d5d69;
+    font-variant-numeric: tabular-nums; padding-left: 4px;
+  }
+  .msg-row.read .subject, .msg-row.read .from { font-weight: 400; color: #30303a; }
+  .msg-row.unread .subject, .msg-row.unread .from { font-weight: 700; color: #13131a; }
+  .msg-row.selected { background: #0b6be6; color: #fff; }
+  .msg-row.selected .subject, .msg-row.selected .from { color: #fff; font-weight: 500; }
+  .msg-row.selected .date { color: #f2f7ff; }
+  .msg-row.selected .subject { font-weight: 600; }
+
+  .splitter { height: 3px; flex: none; background: #d3d3da; border-top: 1px solid #e7e7ed; border-bottom: 1px solid #bdbdc7; position: relative; }
+  .splitter::after {
+    content: ""; position: absolute; left: 50%; top: 0px; width: 34px; height: 1px;
+    background: #a9a9b4; transform: translateX(-50%);
+  }
+
+  /* ── Leitor ────────────────────────────────────────────────────── */
+  .reader { flex: 1; min-height: 0; display: flex; flex-direction: column; background: #f0f0f3; }
+  .reader-head { flex: none; background: #fff; border-bottom: 1px solid #d5d5dc; padding: 3px 12px 4px 10px; }
+  .meta-row { height: 28px; display: flex; align-items: center; gap: 0; }
+  .meta-row .label { width: 50px; flex: none; font-size: 11.5px; color: #666672; }
+  .meta-row .value { font-size: 12.5px; color: #17171e; display: flex; align-items: center; gap: 6px; min-width: 0; }
+  .meta-row .value .info { color: #474752; }
+  .meta-row.subject-row .value { font-weight: 700; }
+  .meta-row .value .sub { color: #3b3b46; font-weight: 400; }
+
+  .actions { margin-left: auto; display: flex; align-items: center; gap: 4px; }
+  .btn {
+    height: 25px; padding: 0 9px; border: 1px solid #c9c9d3; border-radius: 5px;
+    background: #f1f1f5; color: #1c1c24; display: flex; align-items: center; gap: 5px;
+    font-size: 12px; font-weight: 500; white-space: nowrap;
+  }
+  .btn svg { color: #2c2c36; }
+  .btn.icon-only { width: 29px; padding: 0; justify-content: center; }
+  .star-btn { width: 26px; height: 26px; display: flex; align-items: center; justify-content: center; color: #4b4b56; margin-left: 2px; }
+  .time { margin-left: auto; font-size: 11.5px; color: #5d5d69; padding-right: 2px; }
+
+  .mail-scroll { flex: 1; min-height: 0; overflow: hidden; position: relative; padding-top: 0; }
+  .mail-canvas { width: 700px; margin: 0 auto; background: #fff; min-height: 100%; box-shadow: 0 0 0 1px #dedee4; }
+  .web-strap { height: 38px; display: flex; align-items: center; justify-content: center; font-size: 11px; color: #70707b; }
+  .web-strap a { color: #70707b; text-decoration: none; }
+  .mail-logo {
+    height: 62px; display: flex; align-items: center; justify-content: center;
+    border-top: 1px solid #e7e7ec; border-bottom: 1px solid #e7e7ec;
+  }
+  .brand-lockup { display: flex; align-items: center; gap: 9px; color: #14141b; }
+  .brand-mark {
+    width: 28px; height: 28px; border-radius: 6px; background: #0b66e4; color: #fff;
+    display: flex; align-items: center; justify-content: center;
+  }
+  .brand-name { font-size: 20px; font-weight: 800; letter-spacing: -.6px; }
+  .brand-sub { font-size: 8px; letter-spacing: 1.6px; color: #555560; font-weight: 700; margin-top: 1px; }
+  .mail-banner {
+    height: 58px; background: #b59a5b; color: #fff; display: flex; align-items: center; justify-content: center;
+    font-size: 19px; font-weight: 500; letter-spacing: -.2px; text-align: center;
+  }
+  .mail-hero {
+    height: 150px; background: linear-gradient(135deg, #dcebf5 0%, #eaf3f9 55%, #f6f9fb 100%);
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px;
+    border-bottom: 1px solid #e3ebf1;
+  }
+  .mail-hero .kicker { font-size: 11px; letter-spacing: 1.5px; color: #3c6f99; font-weight: 700; }
+  .mail-hero .title { font-family: "Iowan Old Style", Georgia, serif; font-size: 30px; color: #16324a; }
+  .mail-hero .title em { font-style: italic; }
+  .mail-hero .sub { font-size: 12px; color: #55718a; }
+  .mail-body { padding: 26px 54px 34px; }
+  .mail-body h2 { font-size: 18px; font-weight: 700; color: #17171e; margin-bottom: 10px; }
+  .mail-body p { font-size: 13px; line-height: 1.62; color: #33333e; margin-bottom: 12px; }
+  .mail-cta {
+    display: inline-flex; align-items: center; height: 36px; padding: 0 20px; border-radius: 5px;
+    background: #0b66e4; color: #fff; font-size: 13px; font-weight: 600; margin-top: 4px;
+  }
+  .mail-foot { border-top: 1px solid #e6e6ec; padding: 14px 54px 22px; font-size: 10.5px; line-height: 1.6; color: #777782; }
+
+  /* ── Barra de status ───────────────────────────────────────────── */
+  .statusbar {
+    height: 23px; flex: none; background: #f7f7fa; border-top: 1px solid #d3d3da;
+    display: flex; align-items: center; padding: 0 12px; font-size: 11px; color: #5b5b66;
+  }
+  .statusbar .left { display: flex; align-items: center; gap: 6px; }
+  .statusbar .dot { width: 6px; height: 6px; border-radius: 50%; background: #30b45a; }
+  .statusbar .right { margin-left: auto; display: flex; align-items: center; gap: 5px; color: #4a4a56; }
+</style>
+</head>
+<body>
+<!-- Sprite de ícones -->
+<svg width="0" height="0" style="position:absolute">
+  <defs>
+    <!-- espaços -->
+    <symbol id="i-mail" viewBox="0 0 24 24"><path fill="currentColor" d="M4 5h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2zm0 2v.4l8 5.1 8-5.1V7H4zm16 2.8-7.4 4.7a1.2 1.2 0 0 1-1.2 0L4 9.8V17h16V9.8z"/></symbol>
+    <symbol id="i-address" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" d="M5 4.5h12.5a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-11a2 2 0 0 1 2-2z"/><circle cx="11" cy="10" r="2.3" fill="none" stroke="currentColor" stroke-width="1.7"/><path fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" d="M7.3 16.5c.5-1.7 1.9-2.6 3.7-2.6s3.2.9 3.7 2.6M18 8.5h2.5M18 12h2.5M18 15.5h2.5"/></symbol>
+    <symbol id="i-calendar" viewBox="0 0 24 24"><rect x="3.5" y="5" width="17" height="15" rx="2" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M3.5 9.5h17M8 3v4M16 3v4" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></symbol>
+    <symbol id="i-tasks" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="m8 12 2.6 2.6L16 9" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-chat" viewBox="0 0 24 24"><path d="M4.5 5h15a1.5 1.5 0 0 1 1.5 1.5v8a1.5 1.5 0 0 1-1.5 1.5H10l-4.5 3.5V16H4.5A1.5 1.5 0 0 1 3 14.5v-8A1.5 1.5 0 0 1 4.5 5z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/></symbol>
+    <symbol id="i-gear" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" d="M12 8.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7zM19 12a7 7 0 0 0-.1-1.2l1.7-1.3-1.8-3.1-2 .8a7 7 0 0 0-2-1.2L14.4 4h-3.6l-.4 2a7 7 0 0 0-2 1.2l-2-.8L4.6 9.5l1.7 1.3a7 7 0 0 0 0 2.4l-1.7 1.3 1.8 3.1 2-.8a7 7 0 0 0 2 1.2l.4 2h3.6l.4-2a7 7 0 0 0 2-1.2l2 .8 1.8-3.1-1.7-1.3c.1-.4.1-.8.1-1.2z"/></symbol>
+    <symbol id="i-collapse" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M10 7H5v10h5M19 12H8m4-4-4 4 4 4"/></symbol>
+
+    <!-- ações -->
+    <symbol id="i-plus" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="i-dots" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.6" fill="currentColor"/><circle cx="12" cy="12" r="1.6" fill="currentColor"/><circle cx="19" cy="12" r="1.6" fill="currentColor"/></symbol>
+    <symbol id="i-chev-down" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="m6 9 6 6 6-6"/></symbol>
+    <symbol id="i-chev-alt" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="m7 10 5 5 5-5"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.2" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="m15.5 15.5 4.5 4.5" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></symbol>
+    <symbol id="i-sliders" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" d="M4 7h10M18 7h2M4 17h2M10 17h10M7 4v6M17 14v6"/><circle cx="15" cy="7" r="2" fill="none" stroke="currentColor" stroke-width="1.7"/><circle cx="9" cy="17" r="2" fill="none" stroke="currentColor" stroke-width="1.7"/></symbol>
+    <symbol id="i-star" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" d="m12 3.7 2.5 5.2 5.7.8-4.1 4 1 5.7L12 16.7l-5.1 2.7 1-5.7-4.1-4 5.7-.8L12 3.7z"/></symbol>
+    <symbol id="i-star-fill" viewBox="0 0 24 24"><path fill="currentColor" d="m12 3.4 2.7 5.5 6.1.9-4.4 4.3 1 6-5.4-2.9-5.4 2.9 1-6-4.4-4.3 6.1-.9L12 3.4z"/></symbol>
+    <symbol id="i-dot" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4.6" fill="currentColor"/></symbol>
+    <symbol id="i-dot-ring" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4.4" fill="none" stroke="currentColor" stroke-width="2"/></symbol>
+    <symbol id="i-reply" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M9.5 7 4.5 12l5 5M5 12h8.5a6 6 0 0 1 6 6v1"/></symbol>
+    <symbol id="i-reply-all" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="m9 7-5 5 5 5M11 7l-5 5 5 5M10 12h5a5 5 0 0 1 5 5v1"/></symbol>
+    <symbol id="i-forward" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="m14.5 7 5 5-5 5M19 12h-8.5a6 6 0 0 0-6 6v1"/></symbol>
+    <symbol id="i-archive" viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="4.5" rx="1" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M5 9v9a1.5 1.5 0 0 0 1.5 1.5h11A1.5 1.5 0 0 0 19 18V9" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M9.5 13h5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></symbol>
+    <symbol id="i-spam" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" d="M13 3.5c.4 3-1.6 4.4-3.1 6.2C8 11.7 7 13.3 7 15.3a5.5 5.5 0 0 0 11 0c0-3.3-2.3-5.3-3.4-7.5-.5 1.2-1.4 1.9-2.2 2.2.8-2.2.8-4.2.6-6.5z"/></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" d="M4.5 6.5h15M9 6.5V4.7h6v1.8M6.5 6.5l.8 12a1.5 1.5 0 0 0 1.5 1.4h6.4a1.5 1.5 0 0 0 1.5-1.4l.8-12M10 10v6M14 10v6"/></symbol>
+    <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M12 10.5v5M12 7.6v.2" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></symbol>
+    <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="7.5" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M12 7.5V12l3 2" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></symbol>
+    <symbol id="i-paperclip" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" d="m8 12.5 5.7-5.7a3 3 0 0 1 4.2 4.2l-7.6 7.6a4.5 4.5 0 0 1-6.4-6.4l7.2-7.2"/></symbol>
+    <symbol id="i-thread" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" d="M4 6h16M4 12h11M4 18h7"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="m5 12 4.5 4.5L19 7"/></symbol>
+    <symbol id="i-panel" viewBox="0 0 24 24"><rect x="3.5" y="5" width="17" height="15" rx="2" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M3.5 10h17M9 10v10" fill="none" stroke="currentColor" stroke-width="1.7"/></symbol>
+
+    <!-- ícones coloridos de pastas (estilo Thunderbird) -->
+    <symbol id="f-inbox" viewBox="0 0 20 20">
+      <path fill="#2f7de1" d="M3 4.2A1.2 1.2 0 0 1 4.2 3h11.6A1.2 1.2 0 0 1 17 4.2v6.1l-1.9 5.2a1.5 1.5 0 0 1-1.4 1H6.3a1.5 1.5 0 0 1-1.4-1L3 10.3V4.2z"/>
+      <path fill="#9bc4f5" d="M3 10.2h4.2l1 2h3.6l1-2H17v.2l-1.9 5.2a1.5 1.5 0 0 1-1.4 1H6.3a1.5 1.5 0 0 1-1.4-1L3 10.4v-.2z"/>
+      <path fill="#1f5fbf" d="M3 4.2A1.2 1.2 0 0 1 4.2 3h11.6A1.2 1.2 0 0 1 17 4.2v6H3v-6z" opacity=".22"/>
+    </symbol>
+    <symbol id="f-drafts" viewBox="0 0 20 20">
+      <path fill="#7b5cd6" d="M5 2.7h6.6L15.5 6v11.3a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V3.7a1 1 0 0 1 1-1z"/>
+      <path fill="#b7a4f0" d="M11.6 2.7 15.5 6h-3.9V2.7z"/>
+      <path fill="#fff" d="M6.5 9.2h6v1.1h-6zm0 2.8h6v1.1h-6zm0 2.8h4v1.1h-4z" opacity=".92"/>
+    </symbol>
+    <symbol id="f-sent" viewBox="0 0 20 20">
+      <path fill="#2fa85a" d="M17.2 3.3 2.9 9.1c-.6.3-.5 1.1.1 1.3l4.7 1.5 1.6 4.8c.2.6 1 .6 1.3.1l6.6-12.6c.3-.6-.3-1.2-1-.9z"/>
+      <path fill="#a5e0b9" d="m7.7 11.9 8.2-7.2-6.4 8.1-.2 3-1.6-3.9z"/>
+    </symbol>
+    <symbol id="f-spam" viewBox="0 0 20 20">
+      <path fill="#e14b3e" d="M10.7 2.4c.3 2.4-1.2 3.5-2.4 5-1.1 1.4-2 2.7-2 4.3a4.7 4.7 0 0 0 9.4 0c0-2.7-1.9-4.4-2.8-6.2-.4.9-1 1.4-1.7 1.7.5-1.7.5-3.2-.5-4.8z"/>
+      <path fill="#ffc45c" d="M10.3 10.3c.9 1 1.4 1.8 1.4 2.8a1.9 1.9 0 0 1-3.8 0c0-1 .8-1.8 2.4-2.8z"/>
+    </symbol>
+    <symbol id="f-trash" viewBox="0 0 20 20">
+      <path fill="#737a89" d="M4 5.6h12v1.1H4zM5.8 7.4h8.4l-.7 8.2a1.3 1.3 0 0 1-1.3 1.2H7.8a1.3 1.3 0 0 1-1.3-1.2l-.7-8.2z"/>
+      <path fill="#aab1bf" d="M8 2.8h4a1 1 0 0 1 1 1V5H7v-1.2a1 1 0 0 1 1-1zM8.4 9v5.2M10 9v5.2M11.6 9v5.2" stroke="#f4f4f7" stroke-width=".9" fill="none" stroke-linecap="round"/>
+    </symbol>
+    <symbol id="f-folder" viewBox="0 0 20 20">
+      <path fill="#f0b42e" d="M2.7 4.6a1.2 1.2 0 0 1 1.2-1.2h4l1.8 1.9h6.4a1.2 1.2 0 0 1 1.2 1.2v8.5a1.2 1.2 0 0 1-1.2 1.2H3.9a1.2 1.2 0 0 1-1.2-1.2V4.6z"/>
+      <path fill="#ffd665" d="M2.7 7.1h14.6v7.9a1.2 1.2 0 0 1-1.2 1.2H3.9a1.2 1.2 0 0 1-1.2-1.2V7.1z"/>
+      <path fill="#c78a16" d="M2.7 7.1h14.6v1H2.7z" opacity=".5"/>
+    </symbol>
+    <symbol id="f-archive" viewBox="0 0 20 20">
+      <rect x="2.7" y="3.7" width="14.6" height="4.2" rx=".9" fill="#a67c45"/>
+      <path fill="#c99a59" d="M4 7.9h12v8a1.1 1.1 0 0 1-1.1 1.1H5.1A1.1 1.1 0 0 1 4 15.9v-8z"/>
+      <path fill="#6c4c24" d="M8 10.6h4v1.1H8z"/>
+    </symbol>
+    <symbol id="f-outbox" viewBox="0 0 20 20">
+      <path fill="#e2892d" d="M3 4.5A1.3 1.3 0 0 1 4.3 3.2h11.4A1.3 1.3 0 0 1 17 4.5v8.1l-2.1 4.2H5.1L3 12.6V4.5z"/>
+      <path fill="#ffd09a" d="M3 9.9h4.4l1 1.6h3.2l1-1.6H17v2.7l-2.1 4.2H5.1L3 12.6V9.9z"/>
+      <path fill="#fff" d="M10 5.7 7.2 9.2h2v2.4h1.6V9.2h2L10 5.7z"/>
+    </symbol>
+    <symbol id="f-clock" viewBox="0 0 20 20">
+      <path fill="#f0b42e" d="M2.7 4.6a1.2 1.2 0 0 1 1.2-1.2h4l1.8 1.9h6.4a1.2 1.2 0 0 1 1.2 1.2v8.5a1.2 1.2 0 0 1-1.2 1.2H3.9a1.2 1.2 0 0 1-1.2-1.2V4.6z"/>
+      <path fill="#ffd665" d="M2.7 7.1h14.6v7.9a1.2 1.2 0 0 1-1.2 1.2H3.9a1.2 1.2 0 0 1-1.2-1.2V7.1z"/>
+      <circle cx="13.9" cy="13.6" r="3.9" fill="#fff" stroke="#4f7ea8" stroke-width="1.1"/>
+      <path d="M13.9 11.3v2.5l1.6 1" fill="none" stroke="#4f7ea8" stroke-width="1.1" stroke-linecap="round"/>
+    </symbol>
+    <symbol id="f-inbox-badge" viewBox="0 0 20 20">
+      <rect x="1.5" y="1.5" width="17" height="17" rx="4" fill="#2f7de1"/>
+      <path fill="#fff" d="M4.6 6.2A1 1 0 0 1 5.6 5.2h8.8a1 1 0 0 1 1 1v4.2l-1.3 3.4a1 1 0 0 1-.9.6H6.8a1 1 0 0 1-.9-.6l-1.3-3.4V6.2z" opacity=".96"/>
+      <path fill="#2f7de1" d="M4.6 9.8h2.7l.6 1.2h4.2l.6-1.2h2.7l-1.2 3.1a1 1 0 0 1-.9.6H6.8a1 1 0 0 1-.9-.6l-1.3-3.1z"/>
+    </symbol>
+  </defs>
+</svg>
+
+<div class="window">
+  <!-- Titlebar -->
+  <header class="titlebar">
+    <div class="traffic"><span></span><span></span><span></span></div>
+    <div class="global-search">
+      <span class="ph">Pesquisar...</span>
+      <span class="keys"><span class="key">⌘</span><span class="key">K</span></span>
+      <span class="spacer"></span>
+      <svg width="16" height="16" class="mag"><use href="#i-search"/></svg>
+    </div>
+    <svg width="20" height="20" class="hamburger"><use href="#i-thread"/></svg>
+  </header>
+
+  <div class="body">
+    <!-- Spaces toolbar -->
+    <nav class="spaces">
+      <div class="space-item active"><svg width="20" height="20"><use href="#i-mail"/></svg></div>
+      <div class="space-item"><svg width="20" height="20"><use href="#i-address"/></svg></div>
+      <div class="space-item"><svg width="20" height="20"><use href="#i-calendar"/></svg></div>
+      <div class="space-item"><svg width="20" height="20"><use href="#i-tasks"/></svg></div>
+      <div class="space-item"><svg width="20" height="20"><use href="#i-chat"/></svg></div>
+      <div class="grow"></div>
+      <div class="space-item" style="margin-bottom:2px"><svg width="19" height="19"><use href="#i-gear"/></svg></div>
+      <div class="space-item bottom" style="margin-bottom:0"><svg width="19" height="19"><use href="#i-collapse"/></svg></div>
+    </nav>
+
+    <!-- Pastas / contas -->
+    <aside class="folders">
+      <div class="compose-row">
+        <div class="new-msg"><svg width="15" height="15"><use href="#i-plus"/></svg>Nova mensagem</div>
+        <div class="more-btn"><svg width="18" height="18"><use href="#i-dots"/></svg></div>
+      </div>
+
+      <div class="account">
+        <div class="acct-head">
+          <svg width="12" height="12" class="chev"><use href="#i-chev-down"/></svg>
+          <svg width="17" height="17"><use href="#f-inbox-badge"/></svg>
+          <span class="name">financeiro@4inmaster.com</span>
+        </div>
+        <div class="folder-row selected">
+          <svg width="16" height="16"><use href="#f-inbox"/></svg><span class="label">Entrada</span><span class="count">1192</span>
+        </div>
+        <div class="folder-row"><svg width="16" height="16"><use href="#f-drafts"/></svg><span class="label">Rascunhos</span></div>
+        <div class="folder-row"><svg width="16" height="16"><use href="#f-sent"/></svg><span class="label">Enviadas</span></div>
+        <div class="folder-row"><svg width="16" height="16"><use href="#f-spam"/></svg><span class="label">Spam</span></div>
+        <div class="folder-row"><svg width="16" height="16"><use href="#f-trash"/></svg><span class="label">Lixeira</span><span class="count">20</span></div>
+        <div class="folder-row"><svg width="16" height="16"><use href="#f-clock"/></svg><span class="label">Adiado</span></div>
+        <div class="folder-row"><svg width="16" height="16"><use href="#f-archive"/></svg><span class="label">Arquivo Morto</span></div>
+        <div class="folder-row"><svg width="16" height="16"><use href="#f-folder"/></svg><span class="label">Lidia</span></div>
+        <div class="folder-row"><svg width="16" height="16"><use href="#f-folder"/></svg><span class="label">Notes</span></div>
+        <div class="folder-row"><svg width="16" height="16"><use href="#f-folder"/></svg><span class="label">Outbox</span></div>
+        <div class="folder-row"><svg width="16" height="16"><use href="#f-outbox"/></svg><span class="label">saved</span><span class="count">3</span></div>
+      </div>
+
+      <div class="account">
+        <div class="acct-head">
+          <svg width="12" height="12" class="chev"><use href="#i-chev-down"/></svg>
+          <svg width="17" height="17"><use href="#f-inbox-badge"/></svg>
+          <span class="name">financeiro@4inmaster.com.br</span>
+        </div>
+        <div class="folder-row">
+          <svg width="16" height="16"><use href="#f-inbox"/></svg><span class="label">Entrada</span><span class="count">605</span>
+        </div>
+        <div class="folder-row"><svg width="16" height="16"><use href="#f-drafts"/></svg><span class="label">Rascunhos</span></div>
+        <div class="folder-row"><svg width="16" height="16"><use href="#f-sent"/></svg><span class="label">E-mails enviados</span><span class="count">253</span></div>
+        <div class="folder-row"><svg width="16" height="16"><use href="#f-spam"/></svg><span class="label">Spam</span><span class="count">1</span></div>
+        <div class="folder-row"><svg width="16" height="16"><use href="#f-trash"/></svg><span class="label">Lixeira</span></div>
+      </div>
+
+      <div class="account">
+        <div class="acct-head">
+          <svg width="12" height="12" class="chev"><use href="#i-chev-down"/></svg>
+          <svg width="17" height="17"><use href="#f-inbox-badge"/></svg>
+          <span class="name">pessoal@4inmaster.com</span>
+        </div>
+        <div class="folder-row">
+          <svg width="16" height="16"><use href="#f-inbox"/></svg><span class="label">Entrada</span><span class="count">82</span>
+        </div>
+        <div class="folder-row"><svg width="16" height="16"><use href="#f-drafts"/></svg><span class="label">Rascunhos</span></div>
+        <div class="folder-row"><svg width="16" height="16"><use href="#f-sent"/></svg><span class="label">Enviadas</span></div>
+        <div class="folder-row"><svg width="16" height="16"><use href="#f-folder"/></svg><span class="label">Notas fiscais</span></div>
+      </div>
+    </aside>
+
+    <!-- Conteúdo -->
+    <main class="content">
+      <!-- Lista de mensagens -->
+      <section class="list-pane">
+        <div class="list-title">
+          <h1>Entrada</h1>
+          <span class="total">1.192 mensagens</span>
+          <div class="quick-filter">
+            <svg width="15" height="15" class="sliders"><use href="#i-sliders"/></svg>
+            Filtro rápido
+          </div>
+        </div>
+        <div class="list-columns">
+          <div class="left-icons">
+            <svg width="14" height="14"><use href="#i-thread"/></svg>
+            <svg width="14" height="14"><use href="#i-star"/></svg>
+            <svg width="14" height="14"><use href="#i-clock"/></svg>
+          </div>
+          <div class="col">Assunto</div>
+          <div class="col">Correspondentes <svg width="12" height="12" class="sort"><use href="#i-chev-down"/></svg></div>
+          <div class="col date">
+            <svg width="13" height="13"><use href="#i-clock"/></svg>Data
+            <svg width="13" height="13" class="chev"><use href="#i-chev-alt"/></svg>
+          </div>
+        </div>
+        <div class="rows">
+          <div class="msg-row selected">
+            <div class="marks">
+              <svg width="15" height="15"><use href="#i-star"/></svg>
+              <svg width="12" height="12"><use href="#i-dot-ring"/></svg>
+            </div>
+            <div class="subject">O verão chegou! Ofertas em Ar-condicionado</div>
+            <div class="from">Fast Shop &lt;fastnews@curadoria.fastshop.com.br&gt;</div>
+            <div class="date"><svg width="12" height="12"><use href="#i-clock"/></svg>10:46</div>
+          </div>
+          <div class="msg-row unread">
+            <div class="marks">
+              <svg width="15" height="15" style="color:#d6d6de"><use href="#i-star"/></svg>
+              <svg width="12" height="12" style="color:#2f7de1"><use href="#i-dot"/></svg>
+            </div>
+            <div class="subject">⚠ COMUNICADO: Seu CNPJ foi consultado!</div>
+            <div class="from">Serasa Experian &lt;contato@comunicacao.serasaexperian.com.br&gt;</div>
+            <div class="date"><svg width="12" height="12"><use href="#i-clock"/></svg>10:15</div>
+          </div>
+          <div class="msg-row unread">
+            <div class="marks">
+              <svg width="15" height="15" style="color:#f0a020"><use href="#i-star-fill"/></svg>
+              <svg width="12" height="12" style="color:#2f7de1"><use href="#i-dot"/></svg>
+            </div>
+            <div class="subject">Quantas fotos cabem no seu ano?</div>
+            <div class="from">Photo &lt;promocoes@mailmkt.photo.com.br&gt;</div>
+            <div class="date"><svg width="12" height="12"><use href="#i-clock"/></svg>10:05</div>
+          </div>
+          <div class="msg-row unread" style="background:#e9f1fc">
+            <div class="marks">
+              <svg width="15" height="15" style="color:#b9b9c4"><use href="#i-star"/></svg>
+              <svg width="12" height="12" style="color:#2f7de1"><use href="#i-dot"/></svg>
+            </div>
+            <div class="subject">Jin, IPVA 2027 liberado para pagar no Zul+ 🚗</div>
+            <div class="from">Zul+ &lt;equipe@praquemdirige.zuldigital.com.br&gt;</div>
+            <div class="date"><svg width="12" height="12"><use href="#i-clock"/></svg>09:12</div>
+          </div>
+          <div class="msg-row unread">
+            <div class="marks">
+              <svg width="15" height="15" style="color:#d6d6de"><use href="#i-star"/></svg>
+              <svg width="12" height="12" style="color:#2f7de1"><use href="#i-dot"/></svg>
+            </div>
+            <div class="subject">🔥 Camila, ainda dá tempo de participar da ROTA PREMIADA!</div>
+            <div class="from">PNEUSTORE &lt;news@mkt.pneustore.com.br&gt;</div>
+            <div class="date"><svg width="12" height="12"><use href="#i-clock"/></svg>08:19</div>
+          </div>
+          <div class="msg-row unread">
+            <div class="marks">
+              <svg width="15" height="15" style="color:#d6d6de"><use href="#i-star"/></svg>
+              <svg width="12" height="12" style="color:#2f7de1"><use href="#i-dot"/></svg>
+            </div>
+            <div class="subject">Semicondutores pesam em Nova York</div>
+            <div class="from">Research Agora Investimentos &lt;research@conteudo.agorainvestimentos.com.br&gt;</div>
+            <div class="date"><svg width="12" height="12"><use href="#i-clock"/></svg>08:18</div>
+          </div>
+          <div class="msg-row read">
+            <div class="marks">
+              <svg width="15" height="15" style="color:#f0a020"><use href="#i-star-fill"/></svg>
+              <svg width="14" height="14" style="color:#d0d0d9"><use href="#i-reply"/></svg>
+            </div>
+            <div class="subject">✨ Restock &amp; Save: Take 15% Off Magnesium Supplements</div>
+            <div class="from">Vitacost &lt;newsletter@email.vitacost.com&gt;</div>
+            <div class="date"><svg width="12" height="12"><use href="#i-clock"/></svg>02:03</div>
+          </div>
+          <div class="msg-row read">
+            <div class="marks">
+              <svg width="15" height="15" style="color:#d6d6de"><use href="#i-star"/></svg>
+              <svg width="14" height="14" style="color:#3d8ee8"><use href="#i-reply-all"/></svg>
+            </div>
+            <div class="subject">[zubair-trabzada/geo-seo-claude] Correct what blocking GPT...</div>
+            <div class="from">khalid-hamadeh &lt;notifications@github.com&gt;</div>
+            <div class="date"><svg width="12" height="12"><use href="#i-clock"/></svg>21/12/2026, 21:46</div>
+          </div>
+          <div class="msg-row unread">
+            <div class="marks">
+              <svg width="15" height="15" style="color:#d6d6de"><use href="#i-star"/></svg>
+              <svg width="12" height="12" style="color:#2f7de1"><use href="#i-dot"/></svg>
+            </div>
+            <div class="subject">👤 Uma pessoa da empresa Companhia Industrial Cataguases...</div>
+            <div class="from">Carla Pian no LinkedIn &lt;messages-noreply@linkedin.com&gt;</div>
+            <div class="date"><svg width="12" height="12"><use href="#i-clock"/></svg>21/12/2026, 20:29</div>
+          </div>
+          <div class="msg-row unread">
+            <div class="marks">
+              <svg width="15" height="15" style="color:#d6d6de"><use href="#i-star"/></svg>
+              <svg width="12" height="12" style="color:#2f7de1"><use href="#i-dot"/></svg>
+            </div>
+            <div class="subject">⚡ Alex, as suas últimas horas para estudar no DIO PRO para ...</div>
+            <div class="from">Iglá do DIO &lt;ead@dio.me&gt;</div>
+            <div class="date"><svg width="12" height="12"><use href="#i-clock"/></svg>21/12/2026, 19:44</div>
+          </div>
+          <div class="msg-row read">
+            <div class="marks">
+              <svg width="15" height="15" style="color:#d6d6de"><use href="#i-star"/></svg>
+              <svg width="14" height="14" style="color:#d0d0d9"><use href="#i-paperclip"/></svg>
+            </div>
+            <div class="subject">💧 Apetite global de novo fôlego ao Ibovespa</div>
+            <div class="from">Research Agora Investimentos &lt;research@conteudo.agorainvestimentos.com.br&gt;</div>
+            <div class="date"><svg width="12" height="12"><use href="#i-clock"/></svg>21/12/2026, 19:02</div>
+          </div>
+        </div>
+      </section>
+
+      <div class="splitter"></div>
+
+      <!-- Leitor -->
+      <section class="reader">
+        <div class="reader-head">
+          <div class="meta-row">
+            <div class="label">De</div>
+            <div class="value">Fast Shop &lt;fastnews@curadoria.fastshop.com.br&gt;
+              <svg width="14" height="14" class="info"><use href="#i-info"/></svg>
+            </div>
+            <div class="actions">
+              <div class="btn"><svg width="14" height="14"><use href="#i-reply"/></svg>Responder</div>
+              <div class="btn"><svg width="14" height="14"><use href="#i-forward"/></svg>Encaminhar</div>
+              <div class="btn"><svg width="14" height="14"><use href="#i-archive"/></svg>Arquivar</div>
+              <div class="btn"><svg width="14" height="14"><use href="#i-spam"/></svg>Spam</div>
+              <div class="btn"><svg width="14" height="14"><use href="#i-trash"/></svg>Excluir</div>
+              <div class="btn"><svg width="15" height="15"><use href="#i-dots"/></svg>Mais</div>
+              <div class="star-btn"><svg width="17" height="17"><use href="#i-star"/></svg></div>
+            </div>
+          </div>
+          <div class="meta-row">
+            <div class="label">Para</div>
+            <div class="value">Alex Mok
+              <svg width="14" height="14" class="info"><use href="#i-info"/></svg>
+            </div>
+            <div class="time">10:46</div>
+          </div>
+          <div class="meta-row subject-row">
+            <div class="label">Assunto</div>
+            <div class="value">O verão chegou! Ofertas em Ar-condicionado</div>
+          </div>
+        </div>
+
+        <div class="mail-scroll">
+          <div class="mail-canvas">
+            <div class="web-strap"><a href="#">Para ver essa página na web, clique aqui.</a></div>
+            <div class="mail-logo">
+              <div class="brand-lockup">
+                <div class="brand-mark"><svg width="18" height="18"><use href="#i-mail"/></svg></div>
+                <div>
+                  <div class="brand-name">BYA SHOP</div>
+                  <div class="brand-sub">OFERTAS DA SEMANA</div>
+                </div>
+              </div>
+            </div>
+            <div class="mail-banner">Desconto exclusivo válido das 10h do dia 22/12 às 10h do dia 23/12</div>
+            <div class="mail-hero">
+              <div class="kicker">CLIMA DE VERÃO</div>
+              <div class="title">Oferta <em>Super Fast</em></div>
+              <div class="sub">até às 10h do dia 23/12</div>
+            </div>
+            <div class="mail-body">
+              <h2>Ar-condicionado com condições especiais</h2>
+              <p>O verão chegou e a sua casa merece conforto. Aproveite descontos exclusivos em ar-condicionado inverter, ventiladores e climatizadores selecionados, com frete grátis para todo o Brasil.</p>
+              <p>As ofertas são válidas somente nesta terça-feira, das 10h do dia 22/12 às 10h do dia 23/12, ou enquanto durarem os estoques.</p>
+              <div class="mail-cta">Ver ofertas</div>
+            </div>
+            <div class="mail-foot">
+              Você está recebendo este e-mail porque se cadastrou para receber novidades e promoções.<br>
+              Para cancelar o recebimento, clique aqui. · Central de ajuda · Política de privacidade
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <footer class="statusbar">
+    <div class="left"><span class="dot"></span>Sincronizado · 3 contas</div>
+    <div class="right"><svg width="13" height="13"><use href="#i-panel"/></svg>Painel hoje<svg width="11" height="11"><use href="#i-chev-down"/></svg></div>
+  </footer>
+</div>
+</body>
+</html>

@@ -50,6 +50,37 @@ impl From<io::Error> for StoreError {
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Normalize a Message-ID header value (trim whitespace and angle brackets).
+pub fn normalize_message_id(raw: &str) -> Option<String> {
+    let id = raw.trim().trim_matches(['<', '>']).trim();
+    (!id.is_empty()).then(|| id.to_string())
+}
+
+/// Extract the normalized Message-ID from raw RFC 5322 bytes, if present.
+pub fn message_id_from_raw(raw: &[u8]) -> Option<String> {
+    let head_end = bya_mime::header_block_end(raw);
+    let msg = bya_mime::parse_message_meta(&raw[..head_end]);
+    normalize_message_id(msg.message_id.as_deref().unwrap_or(""))
+}
+
+/// Stable content fingerprint used as a duplicate fallback for messages
+/// without a Message-ID (FNV-1a 64-bit over the raw bytes).
+fn raw_content_hash(raw: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in raw {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+fn raw_dedupe_key(raw: &[u8]) -> String {
+    match message_id_from_raw(raw) {
+        Some(mid) => format!("m:{}", mid),
+        None => format!("r:{:016x}:{}", raw_content_hash(raw), raw.len()),
+    }
+}
+
 fn unique_name() -> String {
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
     let ts = bya_mime::now_unix();
@@ -573,6 +604,27 @@ impl Store {
             }
         }
         Ok((total, unread))
+    }
+
+    /// Move one local message file out of Maildir (e.g. into a backup
+    /// directory during duplicate cleanup) without journaling a server
+    /// delete. The caller is responsible for clearing its tags.
+    pub fn move_message_file_to(&self, folder: &str, id: &str, dest: &Path) -> StoreResult<()> {
+        let path = self.path_for_key(folder, id)?;
+        if dest.exists() {
+            return Err(StoreError::Invalid(format!(
+                "backup destination already exists: {}",
+                dest.display()
+            )));
+        }
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        if std::fs::rename(&path, dest).is_err() {
+            std::fs::copy(&path, dest)?;
+            std::fs::remove_file(&path)?;
+        }
+        Ok(())
     }
 
     /// Add a raw RFC 5322 message; returns its Maildir key.
@@ -1372,13 +1424,34 @@ fn unescape_mbox_from(raw: &[u8]) -> std::borrow::Cow<'_, [u8]> {
 }
 
 impl Store {
+    /// Message dedupe keys already stored in `folder`: Message-ID when
+    /// present, otherwise a raw-content fingerprint for messages without one.
+    fn existing_dedupe_keys(&self, folder: &str) -> StoreResult<std::collections::HashSet<String>> {
+        let mut keys = std::collections::HashSet::new();
+        if !self.folder_exists(folder) {
+            return Ok(keys);
+        }
+        for m in self.list_messages(folder)? {
+            if let Some(mid) = m.message_id.as_deref().and_then(normalize_message_id) {
+                keys.insert(format!("m:{}", mid));
+            } else if let Ok(raw) = self.read_raw(folder, &m.id) {
+                keys.insert(format!("r:{:016x}:{}", raw_content_hash(&raw), raw.len()));
+            }
+        }
+        Ok(keys)
+    }
+
     pub fn import_mbox(&self, folder: &str, data: &[u8]) -> StoreResult<usize> {
         if !self.folder_exists(folder) {
             self.create_folder(folder)?;
         }
+        let mut seen = self.existing_dedupe_keys(folder)?;
         let mut n = 0usize;
         for r in split_mbox_ranges(data) {
             let raw = unescape_mbox_from(&data[r]);
+            if !seen.insert(raw_dedupe_key(&raw)) {
+                continue;
+            }
             self.add_message(folder, &raw, Flags::SEEN)?;
             n += 1;
         }
@@ -1388,6 +1461,9 @@ impl Store {
     /// Streaming mbox import: reads one message at a time from `reader`
     /// (which stays bounded by the largest single message, not the
     /// mailbox size). Used for large Thunderbird local mailboxes.
+    /// Messages already in `folder` (same Message-ID, or same raw bytes
+    /// when no Message-ID exists) and duplicates within the mbox are
+    /// skipped, so re-imports are idempotent.
     pub fn import_mbox_reader<R: BufRead>(
         &self,
         folder: &str,
@@ -1396,16 +1472,19 @@ impl Store {
         if !self.folder_exists(folder) {
             self.create_folder(folder)?;
         }
+        let mut seen = self.existing_dedupe_keys(folder)?;
         let mut n = 0usize;
         let mut buf: Vec<u8> = Vec::new();
         let mut line: Vec<u8> = Vec::new();
         let mut at_start = true;
         let mut in_msg = false;
-        let flush = |buf: &mut Vec<u8>, n: &mut usize| -> StoreResult<()> {
+        let mut flush = |buf: &mut Vec<u8>, n: &mut usize| -> StoreResult<()> {
             if !buf.iter().all(|b| b.is_ascii_whitespace()) {
                 let raw = unescape_mbox_from(buf);
-                self.add_message(folder, &raw, Flags::SEEN)?;
-                *n += 1;
+                if seen.insert(raw_dedupe_key(&raw)) {
+                    self.add_message(folder, &raw, Flags::SEEN)?;
+                    *n += 1;
+                }
             }
             buf.clear();
             Ok(())
@@ -1933,6 +2012,39 @@ mod tests {
         assert!(subjects.iter().any(|x| x == "one"), "{:?}", subjects);
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&root2);
+    }
+
+    #[test]
+    fn mbox_import_skips_existing_and_in_file_duplicates() {
+        let root = temp_root("mboxdedupe");
+        let s = Store::new(&root);
+        s.init().unwrap();
+        s.add_message(
+            "Inbox",
+            b"From: a@x\r\nMessage-ID: <existing@x>\r\nSubject: old\r\n\r\nbody\r\n",
+            Flags::SEEN,
+        )
+        .unwrap();
+        let mbox = concat!(
+            "From a@x Sat Dec 19 12:00:00 2026\r\n",
+            "From: a@x\r\nMessage-ID: <existing@x>\r\nSubject: old\r\n\r\nbody\r\n",
+            "\r\nFrom b@x Sat Dec 19 13:00:00 2026\r\n",
+            "From: b@x\r\nMessage-ID: <new@x>\r\nSubject: new\r\n\r\nbody\r\n",
+            "\r\nFrom c@x Sat Dec 19 14:00:00 2026\r\n",
+            "From: c@x\r\nMessage-ID: <new@x>\r\nSubject: new copy\r\n\r\nbody\r\n",
+        );
+        let mut reader = std::io::BufReader::new(mbox.as_bytes());
+        let n = s.import_mbox_reader("Inbox", &mut reader).unwrap();
+        assert_eq!(n, 1, "existing + in-file duplicate skipped");
+        assert_eq!(s.list_messages("Inbox").unwrap().len(), 2);
+        // Re-running the same import adds nothing.
+        let mut reader = std::io::BufReader::new(mbox.as_bytes());
+        assert_eq!(s.import_mbox_reader("Inbox", &mut reader).unwrap(), 0);
+        assert_eq!(s.list_messages("Inbox").unwrap().len(), 2);
+        // Non-streaming import dedupes the same way.
+        assert_eq!(s.import_mbox("Inbox", mbox.as_bytes()).unwrap(), 0);
+        assert_eq!(s.list_messages("Inbox").unwrap().len(), 2);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
