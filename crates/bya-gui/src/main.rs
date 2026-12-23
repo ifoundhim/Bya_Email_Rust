@@ -58,7 +58,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Application icon, embedded and served as `icons/icon.png` (see `AppAssets`).
 /// In-app icon at display size (128px): the 1024px master stays only
@@ -1772,6 +1772,9 @@ struct ByaMailApp {
     account_filter: String,
     domain_filter: Option<DomainFilter>,
     status: String,
+    /// Address copied to the clipboard recently: drives the inline
+    /// "✓ Copiado" label and the transient notice in the status bar.
+    copy_notice: Option<(String, Instant)>,
     compose: Option<ComposeState>,
     show_accounts: bool,
     accounts_page: accounts_view::AccountsPage,
@@ -1999,6 +2002,7 @@ impl ByaMailApp {
             account_filter: String::new(),
             domain_filter: None,
             status: "Loading…".to_string(),
+            copy_notice: None,
             compose: None,
             show_accounts: false,
             show_addrbook: false,
@@ -2293,6 +2297,41 @@ impl ByaMailApp {
 
     fn set_status(&mut self, s: impl Into<String>) {
         self.status = s.into();
+    }
+
+    fn copied_recently(&self, email: &str) -> bool {
+        self.copy_notice
+            .as_ref()
+            .is_some_and(|(addr, _)| addr.eq_ignore_ascii_case(email))
+    }
+
+    /// Copy a sender address to the clipboard and show transient feedback
+    /// inline ("✓ Copiado") and in the status bar. Does nothing when no
+    /// address can be extracted from `raw`.
+    fn copy_address(&mut self, raw: &str, cx: &mut Context<Self>) {
+        let Some(email) = extract_email(raw) else {
+            return;
+        };
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(email.clone()));
+        let stamp = Instant::now();
+        self.copy_notice = Some((email, stamp));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(1800))
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app
+                    .copy_notice
+                    .as_ref()
+                    .is_some_and(|(_, t)| *t == stamp)
+                {
+                    app.copy_notice = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn refresh_folders(&mut self) {
@@ -6602,22 +6641,65 @@ impl ByaMailApp {
                 .text_color(text_color)
                 .child(subject_shown),
         );
-        let sender_cell = div()
-            .flex_none()
-            .w(px(sender_w))
-            .min_w_0()
-            .px(px(6.0))
+        // Clicking the sender label copies the bare address (also the
+        // recipient in Sent/Drafts rows, where the column shows "Para: …")
+        // and shows inline + status-bar feedback instead of a dialog.
+        let addr_source = if is_sent_like && !m.to.is_empty() {
+            m.to.as_str()
+        } else if !m.from.is_empty() {
+            m.from.as_str()
+        } else {
+            m.to.as_str()
+        };
+        let copy_email = extract_email(addr_source);
+        let just_copied = copy_email
+            .as_deref()
+            .is_some_and(|e| self.copied_recently(e));
+        let sender_label = if just_copied {
+            "✓ Copiado".to_string()
+        } else {
+            who_shown
+        };
+        let mut sender_label_el = div()
+            .id(SharedString::from(format!("copy-sender-{}", m.id)))
             .truncate()
-            .text_size(px(12.5))
-            .font_weight(if selected {
+            .px(px(4.0))
+            .py(px(1.0))
+            .mx(px(-4.0))
+            .rounded(px(4.0))
+            .font_weight(if just_copied {
+                FontWeight::SEMIBOLD
+            } else if selected {
                 FontWeight::MEDIUM
             } else if show_unread {
                 FontWeight::BOLD
             } else {
                 FontWeight::NORMAL
             })
+            .text_color(if just_copied { p.success } else { text_color })
+            .child(sender_label);
+        if let Some(email) = copy_email {
+            let hover_bg = if selected {
+                p.accent_fg.opacity(0.16)
+            } else {
+                p.hover
+            };
+            sender_label_el = sender_label_el
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .on_click(cx.listener(move |app, _ev, _w, cx| {
+                    cx.stop_propagation();
+                    app.copy_address(&email, cx);
+                }));
+        }
+        let sender_cell = div()
+            .flex_none()
+            .w(px(sender_w))
+            .min_w_0()
+            .px(px(6.0))
+            .text_size(px(12.5))
             .text_color(text_color)
-            .child(who_shown);
+            .child(sender_label_el);
         let date_cell = div()
             .flex()
             .flex_row()
@@ -7917,6 +7999,73 @@ impl ByaMailApp {
                 .child(text.to_string())
         };
         let account_label = self.account_label_for_folder(&msg.folder);
+        // Sender identity: click copies the bare address right away, with
+        // the inline "✓ Copiado" swap + status-bar confirmation.
+        let from_addr_source = if !from_email.is_empty() {
+            from_email.as_str()
+        } else {
+            from_name.as_str()
+        };
+        let from_copyable = extract_email(from_addr_source);
+        let from_copied = from_copyable
+            .as_deref()
+            .is_some_and(|e| self.copied_recently(e));
+        let sender_hover = p.accent.opacity(0.12);
+        let mut from_name_el = div()
+            .id("copy-from-name")
+            .flex_none()
+            .max_w(px(220.0))
+            .truncate()
+            .px(px(4.0))
+            .py(px(1.0))
+            .mx(px(-4.0))
+            .rounded(px(4.0))
+            .text_size(px(12.0))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(if from_copied { p.success } else { p.fg })
+            .child(if from_copied && from_email.is_empty() {
+                "✓ Copiado".to_string()
+            } else {
+                from_name.clone()
+            });
+        if let Some(email) = from_copyable.clone() {
+            from_name_el = from_name_el
+                .cursor_pointer()
+                .hover(move |s| s.bg(sender_hover))
+                .on_click(cx.listener(move |app, _ev, _w, cx| {
+                    cx.stop_propagation();
+                    app.copy_address(&email, cx);
+                }));
+        }
+        let mut from_email_el = div()
+            .id("copy-from-email")
+            .min_w_0()
+            .truncate()
+            .px(px(4.0))
+            .py(px(1.0))
+            .mx(px(-4.0))
+            .rounded(px(4.0))
+            .text_size(px(11.0))
+            .font_weight(if from_copied {
+                FontWeight::SEMIBOLD
+            } else {
+                FontWeight::NORMAL
+            })
+            .text_color(if from_copied { p.success } else { p.muted })
+            .child(if from_copied {
+                "✓ Copiado".to_string()
+            } else {
+                from_email.clone()
+            });
+        if let Some(email) = from_copyable {
+            from_email_el = from_email_el
+                .cursor_pointer()
+                .hover(move |s| s.bg(sender_hover))
+                .on_click(cx.listener(move |app, _ev, _w, cx| {
+                    cx.stop_propagation();
+                    app.copy_address(&email, cx);
+                }));
+        }
         let header_col = div()
             .flex()
             .flex_col()
@@ -7943,24 +8092,8 @@ impl ByaMailApp {
                             .flex_row()
                             .items_baseline()
                             .gap_2()
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .max_w(px(220.0))
-                                    .truncate()
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.fg)
-                                    .child(from_name.clone()),
-                            )
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(px(11.0))
-                                    .text_color(p.muted)
-                                    .child(from_email.clone()),
-                            ),
+                            .child(from_name_el)
+                            .child(from_email_el),
                     )
                     .children(quick_actions),
             )
@@ -8104,7 +8237,12 @@ impl ByaMailApp {
 
     fn status_bar(&self, p: &Palette) -> gpui::AnyElement {
         let busy = self.pending.is_some();
-        let (dot, text) = if busy {
+        let (dot, text) = if let Some((addr, _)) = &self.copy_notice {
+            (
+                p.success,
+                format!("Endereço copiado para a área de transferência: {addr}"),
+            )
+        } else if busy {
             (
                 p.warning,
                 format!("{}  {}", self.pending_label, self.status),
@@ -10336,6 +10474,26 @@ fn selection_after_removal(old_pos: usize, len: usize) -> Option<usize> {
     (len > 0).then(|| old_pos.min(len - 1))
 }
 
+/// Extract the bare address from a formatted sender string
+/// ("Name <a@b>", "a@b", or a list with several addresses). Returns None
+/// when the string has no usable address (e.g. a bare display name).
+fn extract_email(raw: &str) -> Option<String> {
+    bya_mime::parse_address_list(raw)
+        .into_iter()
+        .map(|a| {
+            a.email
+                .trim()
+                .trim_matches(|c| c == '<' || c == '>')
+                .to_string()
+        })
+        .find(|e| {
+            let Some((local, domain)) = e.split_once('@') else {
+                return false;
+            };
+            !local.is_empty() && !domain.is_empty() && !domain.chars().any(char::is_whitespace)
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -10350,6 +10508,26 @@ mod tests {
         assert_eq!(selection_after_removal(0, 3), Some(0));
         // Empty listing: nothing to select.
         assert_eq!(selection_after_removal(0, 0), None);
+    }
+
+    #[test]
+    fn extract_email_handles_name_addr_and_lists() {
+        assert_eq!(
+            extract_email("Mariana Costa <mariana.costa@businessclinic.com.br>").as_deref(),
+            Some("mariana.costa@businessclinic.com.br")
+        );
+        assert_eq!(
+            extract_email("mariana@example.com").as_deref(),
+            Some("mariana@example.com")
+        );
+        assert_eq!(
+            extract_email("\"Doe, Jane\" <jane@example.com>, bob@example.org").as_deref(),
+            Some("jane@example.com")
+        );
+        // Display name without an address cannot be copied.
+        assert_eq!(extract_email("Mariana Costa"), None);
+        assert_eq!(extract_email("(unknown sender)"), None);
+        assert_eq!(extract_email(""), None);
     }
 
     #[test]
