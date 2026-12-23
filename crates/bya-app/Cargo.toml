@@ -7,6 +7,7 @@ description = "Bya Mail use-case layer: sync, send and account provisioning shar
 
 [dependencies]
 bya-core = { path = "../bya-core" }
+bya-mime = { path = "../bya-mime" }
 bya-store = { path = "../bya-store" }
 bya-proto = { path = "../bya-proto" }
 bya-calendar = { path = "../bya-calendar" }

@@ -168,6 +168,110 @@ impl ComposeState {
     }
 }
 
+/// The recipient token currently being typed in a To/Cc/Bcc field:
+/// text after the last comma/semicolon (trimmed).
+pub fn recipient_query(text: &str) -> &str {
+    let cut = text
+        .rfind(|c| c == ',' || c == ';')
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    text[cut..].trim()
+}
+
+/// Lowercase and strip common Latin diacritics so "jose" matches "José".
+pub fn fold_search(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.to_lowercase().chars() {
+        let mapped = match ch {
+            'á' | 'à' | 'â' | 'ã' | 'ä' | 'å' | 'ā' => 'a',
+            'é' | 'è' | 'ê' | 'ë' | 'ē' => 'e',
+            'í' | 'ì' | 'î' | 'ï' | 'ī' => 'i',
+            'ó' | 'ò' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' => 'o',
+            'ú' | 'ù' | 'û' | 'ü' | 'ū' => 'u',
+            'ç' => 'c',
+            'ñ' => 'n',
+            'ý' | 'ÿ' => 'y',
+            other => other,
+        };
+        out.push(mapped);
+    }
+    out
+}
+
+/// Contacts matching `query` (all whitespace-separated terms must appear
+/// in the name or an address), ranked prefix-first and sorted by name.
+/// Returns at most `limit` contacts.
+pub fn match_contacts<'a>(contacts: &'a [Contact], query: &str, limit: usize) -> Vec<&'a Contact> {
+    let q = fold_search(query.trim());
+    if q.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    let terms: Vec<&str> = q.split_whitespace().collect();
+    let mut scored: Vec<(u8, String, &Contact)> = Vec::new();
+    for c in contacts {
+        let name = fold_search(&c.name);
+        let emails: Vec<String> = c.emails.iter().map(|e| fold_search(e)).collect();
+        if !terms
+            .iter()
+            .all(|t| name.contains(t) || emails.iter().any(|e| e.contains(t)))
+        {
+            continue;
+        }
+        let rank = if name.starts_with(&q) || emails.iter().any(|e| e.starts_with(&q)) {
+            0
+        } else if name
+            .split(|ch: char| !ch.is_alphanumeric())
+            .any(|w| !w.is_empty() && w.starts_with(&q))
+            || emails.iter().any(|e| {
+                e.split(|ch: char| !ch.is_alphanumeric())
+                    .any(|w| !w.is_empty() && w.starts_with(&q))
+            })
+        {
+            1
+        } else {
+            2
+        };
+        scored.push((rank, name, c));
+    }
+    scored.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.emails.cmp(&b.2.emails))
+    });
+    scored.into_iter().take(limit).map(|(_, _, c)| c).collect()
+}
+
+/// Render a contact for insertion into a recipient field: `Name <addr>`
+/// when there is a real display name, otherwise just the address.
+pub fn format_contact(contact: &Contact) -> String {
+    let email = contact.emails.first().map(String::as_str).unwrap_or("");
+    let name = contact.name.trim();
+    if name.is_empty() || name.eq_ignore_ascii_case(email) || name.contains('@') {
+        email.to_string()
+    } else if name.chars().any(|c| ",;\"<>()".contains(c)) {
+        format!("\"{}\" <{}>", name.replace('"', "\\\""), email)
+    } else {
+        format!("{} <{}>", name, email)
+    }
+}
+
+/// Replace the token currently being typed in a recipient field with the
+/// chosen contact, preserving earlier recipients and adding `", "` so
+/// the next recipient can be typed right away.
+pub fn insert_contact_text(text: &str, contact: &Contact) -> String {
+    let formatted = format_contact(contact);
+    let cut = text.rfind(|c| c == ',' || c == ';').map(|i| i + 1).unwrap_or(0);
+    let prefix = text[..cut]
+        .trim_end()
+        .trim_end_matches(|c| c == ',' || c == ';')
+        .trim_end();
+    if prefix.is_empty() {
+        format!("{formatted}, ")
+    } else {
+        format!("{prefix}, {formatted}, ")
+    }
+}
+
 fn quote_body(msg: &Message) -> String {
     let mut out = String::new();
     out.push_str(&format!(
@@ -361,4 +465,58 @@ mod tests {
         assert!(!text.contains("hidden@example.com"));
         assert!(text.contains("Subject: Hi"));
     }
+
+    fn contact(name: &str, email: &str) -> Contact {
+        Contact {
+            id: String::new(),
+            name: name.into(),
+            emails: vec![email.into()],
+            phones: vec![],
+            org: None,
+            notes: None,
+        }
+    }
+
+    #[test]
+    fn contact_suggestions_match_name_email_and_accents() {
+        let contacts = vec![
+            contact("José da Silva", "jose@silva.com"),
+            contact("Maria Souza", "maria@souza.com"),
+            contact("joao@x.com", "joao@x.com"),
+        ];
+        let hits = match_contacts(&contacts, "jose", 8);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].emails[0], "jose@silva.com");
+
+        let hits = match_contacts(&contacts, "souza", 8);
+        assert_eq!(hits[0].emails[0], "maria@souza.com");
+
+        let hits = match_contacts(&contacts, "maria@sou", 8);
+        assert_eq!(hits[0].emails[0], "maria@souza.com");
+
+        let hits = match_contacts(&contacts, "jo", 8);
+        assert_eq!(hits.len(), 2, "José and joao@x.com both start with jo");
+        assert_eq!(match_contacts(&contacts, "", 8).len(), 0);
+    }
+
+    #[test]
+    fn insert_contact_replaces_current_token_only() {
+        let c = contact("Maria Souza", "maria@souza.com");
+        assert_eq!(insert_contact_text("", &c), "Maria Souza <maria@souza.com>, ");
+        assert_eq!(
+            insert_contact_text("ma", &c),
+            "Maria Souza <maria@souza.com>, "
+        );
+        assert_eq!(
+            insert_contact_text("Joao <joao@x.com>, ma", &c),
+            "Joao <joao@x.com>, Maria Souza <maria@souza.com>, "
+        );
+        assert_eq!(
+            insert_contact_text("Joao <joao@x.com>;", &c),
+            "Joao <joao@x.com>, Maria Souza <maria@souza.com>, "
+        );
+        let bare = contact("joao@x.com", "joao@x.com");
+        assert_eq!(insert_contact_text("", &bare), "joao@x.com, ");
+    }
+
 }

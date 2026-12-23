@@ -1231,6 +1231,10 @@ pub struct Contact {
 pub struct AddressBook {
     #[serde(default)]
     pub contacts: Vec<Contact>,
+    /// Addresses the user removed from the contacts list: mail harvest
+    /// never adds them back.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suppressed_emails: Vec<String>,
 }
 
 fn vcard_unescape(s: &str) -> String {
@@ -1273,6 +1277,10 @@ impl AddressBook {
     }
     /// Insert or merge by case-insensitive email; falls back to name match.
     pub fn upsert(&mut self, mut c: Contact) {
+        // A contact added or imported by hand overrides an earlier
+        // removal, so mail harvest may keep updating it again.
+        let adds: Vec<String> = c.emails.iter().map(|e| e.to_ascii_lowercase()).collect();
+        self.suppressed_emails.retain(|e| !adds.iter().any(|x| x == e));
         if c.id.is_empty() {
             c.id = format!(
                 "c{}-{}",
@@ -1315,6 +1323,84 @@ impl AddressBook {
             }
             None => self.contacts.push(c),
         }
+    }
+    /// Merge contacts harvested from mail, matching by email only so
+    /// two different people sharing a first name are never combined.
+    /// Existing manual data (phone, notes, custom name) is preserved;
+    /// an empty or placeholder name is filled with the harvested name.
+    /// Returns `(added, updated)`.
+    pub fn merge_email_contacts(&mut self, incoming: Vec<Contact>) -> (usize, usize) {
+        let mut added = 0usize;
+        let mut updated = 0usize;
+        for c in incoming {
+            let Some(email) = c.emails.first().cloned() else {
+                continue;
+            };
+            if self
+                .suppressed_emails
+                .iter()
+                .any(|x| x.eq_ignore_ascii_case(&email))
+            {
+                continue;
+            }
+            if let Some(e) = self.contacts.iter_mut().find(|e| {
+                e.emails
+                    .iter()
+                    .any(|x| x.eq_ignore_ascii_case(&email))
+            }) {
+                let mut changed = false;
+                let placeholder = e.name.trim().is_empty()
+                    || e.name.eq_ignore_ascii_case(&email)
+                    || e.emails
+                        .iter()
+                        .any(|x| x.eq_ignore_ascii_case(e.name.trim()));
+                if placeholder
+                    && !c.name.trim().is_empty()
+                    && !c.name.eq_ignore_ascii_case(&email)
+                {
+                    e.name = c.name.clone();
+                    changed = true;
+                }
+                for em in &c.emails {
+                    if !e.emails.iter().any(|x| x.eq_ignore_ascii_case(em)) {
+                        e.emails.push(em.clone());
+                        changed = true;
+                    }
+                }
+                if changed {
+                    updated += 1;
+                }
+            } else {
+                self.contacts.push(c);
+                added += 1;
+            }
+        }
+        (added, updated)
+    }
+    /// Remove contacts with `email` from the address book and remember
+    /// the address so the mail-based harvest does not bring it back.
+    pub fn suppress_email(&mut self, email: &str) -> bool {
+        let email = email.trim();
+        if email.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        if !self
+            .suppressed_emails
+            .iter()
+            .any(|x| x.eq_ignore_ascii_case(email))
+        {
+            self.suppressed_emails.push(email.to_ascii_lowercase());
+            changed = true;
+        }
+        let before = self.contacts.len();
+        self.contacts.retain(|c| {
+            !c.emails.iter().any(|e| e.eq_ignore_ascii_case(email))
+        });
+        if self.contacts.len() != before {
+            changed = true;
+        }
+        changed
     }
     pub fn search(&self, q: &str) -> Vec<&Contact> {
         let q = q.to_ascii_lowercase();

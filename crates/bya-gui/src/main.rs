@@ -1826,6 +1826,12 @@ struct ByaMailApp {
     /// Outgoing message delivery runs independently of sync jobs, so
     /// clicking Send during a background sync is never silently ignored.
     send_rx: Option<Receiver<PendingResult>>,
+    /// Contact harvest (senders from mail) runs off the UI thread.
+    contacts_rx: Option<Receiver<Vec<Contact>>>,
+    contacts_harvest_started: bool,
+    /// Mail moved to/from Junk or a sync finished: harvest again on the
+    /// next frame.
+    contacts_dirty: bool,
     pending_label: String,
     /// The running sync is a background push of local changes: its
     /// result only reaches the status bar on error or new mail.
@@ -2046,6 +2052,9 @@ impl ByaMailApp {
             contact_phone: String::new(),
             pending: None,
             send_rx: None,
+            contacts_rx: None,
+            contacts_harvest_started: false,
+            contacts_dirty: false,
             idle_rx: None,
             idle_stop: None,
             pending_idle_accounts: Vec::new(),
@@ -2301,6 +2310,134 @@ impl ByaMailApp {
 
     fn set_status(&mut self, s: impl Into<String>) {
         self.status = s.into();
+    }
+
+    /// Scan all mail folders on a background thread and build contacts
+    /// from the people who sent mail (spam senders excluded). The result
+    /// is merged into the address book when it lands in `poll_pending`.
+    fn spawn_contacts_harvest(&mut self) {
+        if self.contacts_rx.is_some() || self.is_message_window {
+            return;
+        }
+        let store = self.store.clone();
+        let accounts = self.profile.accounts.clone();
+        let (tx, rx) = channel::<Vec<Contact>>();
+        thread::spawn(move || {
+            let contacts = bya_app::contacts::harvest_sender_contacts(&store, &accounts);
+            let _ = tx.send(contacts);
+        });
+        self.contacts_rx = Some(rx);
+    }
+
+    fn start_contacts_harvest(&mut self, cx: &mut Context<Self>) {
+        if self.contacts_rx.is_some() {
+            return;
+        }
+        self.spawn_contacts_harvest();
+        self.start_poll(cx);
+        cx.notify();
+    }
+
+    /// Contacts matching the token being typed in a To/Cc/Bcc field.
+    fn recipient_suggestions(&self, field: FieldId) -> Vec<Contact> {
+        if self.compose.is_none() {
+            return Vec::new();
+        }
+        let q = recipient_query(self.field_text(field));
+        if q.is_empty() {
+            return Vec::new();
+        }
+        match_contacts(&self.address_book.contacts, q, 8)
+            .into_iter()
+            .cloned()
+            .collect()
+    }
+
+    /// Put a chosen contact into the recipient field, replacing only the
+    /// token currently being typed and keeping earlier recipients.
+    fn pick_contact(&mut self, field: FieldId, contact: &Contact, cx: &mut Context<Self>) {
+        if self.compose.is_none() {
+            return;
+        }
+        let current = self.field_text(field).to_string();
+        let updated = insert_contact_text(&current, contact);
+        *self.field_text_mut(field) = updated;
+        self.focus_request = Some(field);
+        cx.notify();
+    }
+
+    /// Enter on an open suggestion list accepts the first match.
+    fn accept_first_suggestion(&mut self, field: FieldId, cx: &mut Context<Self>) -> bool {
+        if let Some(c) = self.recipient_suggestions(field).into_iter().next() {
+            self.pick_contact(field, &c, cx);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn suggestion_list(
+        &self,
+        field: FieldId,
+        prefix: &'static str,
+        suggestions: Vec<Contact>,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let p = palette(cx);
+        let len = suggestions.len();
+        let mut list = div()
+            .id(SharedString::from(format!("sug-list-{prefix}")))
+            .flex()
+            .flex_col()
+            .rounded_md()
+            .border_1()
+            .border_color(p.border)
+            .bg(p.surface)
+            .overflow_hidden();
+        for (i, c) in suggestions.into_iter().enumerate() {
+            let contact = c.clone();
+            let email = c.emails.first().cloned().unwrap_or_default();
+            let show_email = !c.name.eq_ignore_ascii_case(&email);
+            let row = div()
+                .id(SharedString::from(format!("sug-{prefix}-{i}")))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .px(px(10.0))
+                .py(px(5.0))
+                .cursor_pointer()
+                .hover(|s| s.bg(p.hover))
+                .when(i + 1 < len, |d| d.border_b_1().border_color(p.border))
+                .child(
+                    div()
+                        .flex_none()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.fg)
+                        .child(c.name.clone()),
+                )
+                .when(show_email && !email.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(p.muted)
+                            .child(email.clone()),
+                    )
+                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |app, _ev, _w, cx| {
+                        cx.stop_propagation();
+                        app.pick_contact(field, &contact, cx);
+                    }),
+                );
+            list = list.child(row);
+        }
+        list.into_any_element()
     }
 
     fn copied_recently(&self, email: &str) -> bool {
@@ -3020,6 +3157,9 @@ impl ByaMailApp {
         match result {
             Ok(()) => {
                 self.push_requested = true;
+                if op == "junk" || op == "notjunk" {
+                    self.contacts_dirty = true;
+                }
                 let suffix = training
                     .map(|(ham, spam)| format!(" (training: {} ham / {} spam)", ham, spam))
                     .unwrap_or_default();
@@ -3452,6 +3592,28 @@ impl ByaMailApp {
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
+        // Contacts harvested from mail (background): merge into the
+        // address book and persist.
+        if let Some(rx) = &self.contacts_rx {
+            match rx.try_recv() {
+                Ok(contacts) => {
+                    self.contacts_rx = None;
+                    let (added, updated) = self.address_book.merge_email_contacts(contacts);
+                    if added > 0 || updated > 0 {
+                        let _ = self.address_book.save(&self.profile_dir);
+                        self.set_status(format!(
+                            "Contatos atualizados a partir dos e-mails (+{added})"
+                        ));
+                    }
+                    return true;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.contacts_rx = None;
+                    return true;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
         // IMAP IDLE push: drain pushed account IDs and sync only those
         // accounts (queueing them if another sync is currently running).
         let mut pushed: Vec<String> = Vec::new();
@@ -3638,6 +3800,9 @@ impl ByaMailApp {
                     self.profile = Profile::load(&self.profile_dir);
                     self.refresh_folders();
                     self.refresh_messages();
+                    if was_sync {
+                        self.spawn_contacts_harvest();
+                    }
 
                 } else {
                     let err = res
@@ -3719,6 +3884,7 @@ impl ByaMailApp {
                             .any(|s| matches!(s, AccountHealthState::Checking));
                         let done = app.pending.is_none()
                             && app.send_rx.is_none()
+                            && app.contacts_rx.is_none()
                             && app.search_rx.is_none()
                             && app.startup_rx.is_none()
                             && app.tb_import_rx.is_none()
@@ -3727,6 +3893,7 @@ impl ByaMailApp {
                             && !health_checking;
                         let fast = app.pending.is_some()
                             || app.send_rx.is_some()
+                            || app.contacts_rx.is_some()
                             || app.search_rx.is_some()
                             || app.startup_rx.is_some()
                             || app.tb_import_rx.is_some()
@@ -4998,6 +5165,13 @@ impl ByaMailApp {
             // Cmd/Ctrl+Enter sends from compose.
             if secondary {
                 self.compose_action(ComposeAction::Send, cx);
+            } else if matches!(
+                field,
+                FieldId::ComposeTo | FieldId::ComposeCc | FieldId::ComposeBcc
+            ) {
+                // Enter on an open contact suggestion list accepts the
+                // first match.
+                self.accept_first_suggestion(field, cx);
             }
         } else if field == FieldId::CalNewName {
             self.cal_create_calendar();
@@ -5342,11 +5516,29 @@ impl ByaMailApp {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let p = palette(cx);
+        let is_recipient = matches!(
+            field,
+            FieldId::ComposeTo | FieldId::ComposeCc | FieldId::ComposeBcc
+        );
+        let mut input_col = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .child(self.text_input(field, id, false, cx));
+        if is_recipient && self.active_field == Some(field) {
+            let suggestions = self.recipient_suggestions(field);
+            if !suggestions.is_empty() {
+                input_col = input_col.child(self.suggestion_list(field, id, suggestions, cx));
+            }
+        }
         div()
             .flex()
             .flex_row()
-            .items_center()
+            .items_start()
             .gap_3()
+            .pt(px(3.0))
             .child(
                 div()
                     .w(px(120.0))
@@ -5354,12 +5546,7 @@ impl ByaMailApp {
                     .text_color(p.muted)
                     .child(label.to_string()),
             )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(self.text_input(field, id, false, cx)),
-            )
+            .child(input_col)
             .into_any_element()
     }
 
@@ -8800,6 +8987,14 @@ impl ByaMailApp {
                         },
                     ))
                     .child(self.button(
+                        "addr-reload",
+                        "Atualizar dos e-mails",
+                        BtnStyle::Normal,
+                        true,
+                        cx,
+                        |app, cx| app.start_contacts_harvest(cx),
+                    ))
+                    .child(self.button(
                         "addr-export",
                         "Export vCard…",
                         BtnStyle::Normal,
@@ -8817,13 +9012,27 @@ impl ByaMailApp {
                     )),
             )
             .child(div().h(px(1.0)).bg(p.border));
-        let contacts: Vec<&Contact> = if self.addr_search.trim().is_empty() {
+        let mut contacts: Vec<&Contact> = if self.addr_search.trim().is_empty() {
             self.address_book.contacts.iter().collect()
         } else {
             self.address_book.search(&self.addr_search)
         };
+        contacts.sort_by(|a, b| {
+            a.name
+                .to_lowercase()
+                .cmp(&b.name.to_lowercase())
+                .then_with(|| a.emails.cmp(&b.emails))
+        });
+        body = body.child(
+            div()
+                .text_xs()
+                .text_color(p.muted)
+                .child(format!("{} contato(s)", contacts.len())),
+        );
         if contacts.is_empty() {
-            body = body.child(div().text_sm().text_color(p.muted).child("No contacts."));
+            body = body.child(div().text_sm().text_color(p.muted).child(
+                "Nenhum contato ainda. Os contatos são criados automaticamente a partir dos remetentes dos seus e-mails (exceto spam).",
+            ));
         }
         for c in contacts {
             let mut row = div()
@@ -8858,6 +9067,21 @@ impl ByaMailApp {
                         .text_color(p.muted)
                         .child(format!("tel {}", c.phones.join(", "))),
                 );
+            }
+            if let Some(email) = c.emails.first().cloned() {
+                row = row.child(div().flex_1()).child(self.button(
+                    SharedString::from(format!("addr-remove-{email}")),
+                    "Remover",
+                    BtnStyle::Quiet,
+                    true,
+                    cx,
+                    move |app, _cx| {
+                        if app.address_book.suppress_email(&email) {
+                            let _ = app.address_book.save(&app.profile_dir);
+                            app.set_status("Contato removido");
+                        }
+                    },
+                ));
             }
             body = body.child(row);
         }
@@ -9781,6 +10005,16 @@ impl Render for ByaMailApp {
         if self.push_requested && self.first_frame_rendered {
             self.push_requested = false;
             self.schedule_push(cx);
+        }
+        if self.first_frame_rendered
+            && !self.is_message_window
+            && self.contacts_rx.is_none()
+            && (!self.contacts_harvest_started || self.contacts_dirty)
+        {
+            self.contacts_harvest_started = true;
+            self.contacts_dirty = false;
+            self.spawn_contacts_harvest();
+            self.start_poll(cx);
         }
         if self.settings.auto_sync_on_startup && !self.auto_sync_done {
             self.auto_sync_done = true;

@@ -682,6 +682,53 @@ impl Store {
         Ok(key)
     }
 
+    /// Parse only the From header(s) of every message in `folder`,
+    /// reading just each file's header block (never bodies or attachments).
+    /// Used to build the address book from mail senders cheaply.
+    pub fn scan_folder_senders(&self, folder: &str) -> StoreResult<Vec<Vec<MailAddress>>> {
+        let paths = self.scan_folder(folder)?;
+        let read_one = |p: &Path| -> StoreResult<Vec<MailAddress>> {
+            let (head, _) = Self::read_header_block(p)?;
+            Ok(bya_mime::parse_message_meta(&head).from)
+        };
+        const PAR_MIN: usize = 256;
+        if paths.len() < PAR_MIN {
+            return paths.iter().map(|p| read_one(p)).collect();
+        }
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(2, 8);
+        let chunk_size = paths.len().div_ceil(workers).max(1);
+        let mut out = Vec::with_capacity(paths.len());
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = paths
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    scope.spawn(move || {
+                        chunk
+                            .iter()
+                            .map(|p| read_one(p))
+                            .collect::<Vec<StoreResult<Vec<MailAddress>>>>()
+                    })
+                })
+                .collect();
+            for h in handles {
+                match h.join() {
+                    Ok(mut v) => {
+                        for r in v.drain(..) {
+                            if let Ok(x) = r {
+                                out.push(x);
+                            }
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+        });
+        Ok(out)
+    }
+
     /// Read only the header block of a message file (stops at the blank
     /// line; capped at 1 MiB like the MIME parser). Returns (head, body_offset).
     fn read_header_block(path: &Path) -> StoreResult<(Vec<u8>, usize)> {
