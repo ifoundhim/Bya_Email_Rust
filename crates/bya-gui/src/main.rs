@@ -2308,6 +2308,76 @@ impl ByaMailApp {
     /// Copy a sender address to the clipboard and show transient feedback
     /// inline ("✓ Copiado") and in the status bar. Does nothing when no
     /// address can be extracted from `raw`.
+    /// Inline clickable entries for a To/Cc list in the reading-pane
+    /// header. Each shows the display name (or bare address); clicking
+    /// copies that mailbox's address and temporarily swaps its label to
+    /// "✓ Copiado".
+    fn recipient_elems(
+        &self,
+        addrs: &[MailAddress],
+        prefix: &str,
+        cx: &mut Context<Self>,
+    ) -> Vec<gpui::AnyElement> {
+        let p = palette(cx);
+        let hover_bg = p.accent.opacity(0.12);
+        let mut out = Vec::with_capacity(addrs.len() * 2);
+        for (idx, a) in addrs.iter().enumerate() {
+            let label = a
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|n| !n.is_empty())
+                .unwrap_or(&a.email)
+                .to_string();
+            let email = extract_email(&a.email);
+            let copied = email
+                .as_deref()
+                .is_some_and(|e| self.copied_recently(e));
+            let mut el = div()
+                .id(SharedString::from(format!("copy-{prefix}-{idx}")))
+                .min_w_0()
+                .max_w(px(340.0))
+                .truncate()
+                .px(px(4.0))
+                .py(px(1.0))
+                .mx(px(-4.0))
+                .rounded(px(4.0))
+                .text_size(px(12.0))
+                .font_weight(if copied {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(if copied { p.success } else { p.fg })
+                .child(if copied {
+                    "✓ Copiado".to_string()
+                } else {
+                    label
+                });
+            if let Some(email) = email {
+                el = el
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover_bg))
+                    .on_click(cx.listener(move |app, _ev, _w, cx| {
+                        cx.stop_propagation();
+                        app.copy_address(&email, cx);
+                    }));
+            }
+            out.push(el.into_any_element());
+            if idx + 1 < addrs.len() {
+                out.push(
+                    div()
+                        .flex_none()
+                        .text_size(px(12.0))
+                        .text_color(p.fg)
+                        .child(",")
+                        .into_any_element(),
+                );
+            }
+        }
+        out
+    }
+
     fn copy_address(&mut self, raw: &str, cx: &mut Context<Self>) {
         let Some(email) = extract_email(raw) else {
             return;
@@ -7678,8 +7748,8 @@ impl ByaMailApp {
         };
 
         // Header identity: the sender's name leads, the address follows
-        // muted; recipients are names only (addresses on the sender line
-        // are what people check for phishing, not on the "To" line).
+        // muted; recipients show their display name (or bare address), and
+        // every address in De/Para/Cc is clickable to copy it.
         let (from_name, from_email) = match msg.from.first() {
             Some(a) => match a.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
                 Some(n) => (n.to_string(), a.email.clone()),
@@ -7687,22 +7757,6 @@ impl ByaMailApp {
             },
             None => ("(unknown sender)".to_string(), String::new()),
         };
-        let names = |addrs: &[MailAddress]| {
-            addrs
-                .iter()
-                .map(|a| {
-                    a.name
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|n| !n.is_empty())
-                        .unwrap_or(&a.email)
-                        .to_string()
-                })
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
-        let to_names = names(&msg.to);
-        let cc_names = names(&msg.cc);
         let when = date_friendly(msg.date.or(msg.internal_date));
 
         // Inner reading-pane width in px: viewport minus rail, folder pane,
@@ -8108,10 +8162,13 @@ impl ByaMailApp {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .truncate()
-                            .text_size(px(12.0))
-                            .text_color(p.fg)
-                            .child(to_names),
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_x(px(4.0))
+                            .gap_y(px(2.0))
+                            .children(self.recipient_elems(&msg.to, "to", cx)),
                     )
                     .child(
                         div()
@@ -8134,7 +8191,7 @@ impl ByaMailApp {
                             ),
                     ),
             )
-            .when(!cc_names.is_empty(), |d| {
+            .when(!msg.cc.is_empty(), |d| {
                 d.child(
                     div()
                         .flex()
@@ -8146,10 +8203,13 @@ impl ByaMailApp {
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .truncate()
-                                .text_size(px(12.0))
-                                .text_color(p.fg)
-                                .child(cc_names.clone()),
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_x(px(4.0))
+                                .gap_y(px(2.0))
+                                .children(self.recipient_elems(&msg.cc, "cc", cx)),
                         ),
                 )
             })
