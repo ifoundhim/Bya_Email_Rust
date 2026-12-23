@@ -1823,6 +1823,9 @@ struct ByaMailApp {
     contact_email: String,
     contact_phone: String,
     pending: Option<Receiver<PendingResult>>,
+    /// Outgoing message delivery runs independently of sync jobs, so
+    /// clicking Send during a background sync is never silently ignored.
+    send_rx: Option<Receiver<PendingResult>>,
     pending_label: String,
     /// The running sync is a background push of local changes: its
     /// result only reaches the status bar on error or new mail.
@@ -2042,6 +2045,7 @@ impl ByaMailApp {
             contact_email: String::new(),
             contact_phone: String::new(),
             pending: None,
+            send_rx: None,
             idle_rx: None,
             idle_stop: None,
             pending_idle_accounts: Vec::new(),
@@ -3410,6 +3414,44 @@ impl ByaMailApp {
                 .insert(id, AccountHealthState::Done(health));
             health_hit = true;
         }
+        // Outgoing delivery (compose Send) is independent of background
+        // sync jobs: drain it even while a sync is running.
+        if let Some(rx) = &self.send_rx {
+            match rx.try_recv() {
+                Ok(res) => {
+                    self.send_rx = None;
+                    if let Some(rest) = res.text.strip_prefix("OK:") {
+                        self.set_status(rest.trim().to_string());
+                        self.compose = None;
+                        self.profile = Profile::load(&self.profile_dir);
+                        self.refresh_folders();
+                        self.refresh_messages();
+                    } else {
+                        let err = res
+                            .text
+                            .strip_prefix("ERR:")
+                            .unwrap_or(&res.text)
+                            .trim()
+                            .to_string();
+                        self.set_status(format!("Failed: {err}"));
+                        if let Some(c) = &mut self.compose {
+                            c.error = err;
+                        }
+                    }
+                    return true;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.send_rx = None;
+                    let err = "Send failed: delivery worker stopped unexpectedly".to_string();
+                    self.set_status(format!("Failed: {err}"));
+                    if let Some(c) = &mut self.compose {
+                        c.error = err;
+                    }
+                    return true;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
         // IMAP IDLE push: drain pushed account IDs and sync only those
         // accounts (queueing them if another sync is currently running).
         let mut pushed: Vec<String> = Vec::new();
@@ -3578,7 +3620,6 @@ impl ByaMailApp {
         match rx.try_recv() {
             Ok(res) => {
                 self.pending = None;
-                let was_sending = self.pending_label.starts_with("Sending");
                 let was_sync = self.pending_label == "Get Messages…";
                 self.pending_label.clear();
                 let quiet = std::mem::take(&mut self.pending_quiet);
@@ -3594,9 +3635,6 @@ impl ByaMailApp {
                     if !quiet || !res.new_mail.is_empty() {
                         self.set_status(rest.trim().to_string());
                     }
-                    if was_sending {
-                        self.compose = None;
-                    }
                     self.profile = Profile::load(&self.profile_dir);
                     self.refresh_folders();
                     self.refresh_messages();
@@ -3610,17 +3648,10 @@ impl ByaMailApp {
                         .to_string();
                     self.set_status(format!("Failed: {}", err));
                     self.account_signin_finished(Err(err.clone()));
-                    if was_sending {
-                        if let Some(c) = &mut self.compose {
-                            c.error = err;
-                        }
-                    } else {
-                        // A sync failing on a later account has already
-                        // stored (and filtered) the earlier accounts' mail.
-                        self.refresh_folders();
-                        self.refresh_messages();
-
-                    }
+                    // A sync failing on a later account has already
+                    // stored (and filtered) the earlier accounts' mail.
+                    self.refresh_folders();
+                    self.refresh_messages();
                 }
                 // Update per-account sync errors for sidebar warning badges.
                 for id in &res.synced_accounts {
@@ -3687,6 +3718,7 @@ impl ByaMailApp {
                             .values()
                             .any(|s| matches!(s, AccountHealthState::Checking));
                         let done = app.pending.is_none()
+                            && app.send_rx.is_none()
                             && app.search_rx.is_none()
                             && app.startup_rx.is_none()
                             && app.tb_import_rx.is_none()
@@ -3694,6 +3726,7 @@ impl ByaMailApp {
                             && app.message_rx.is_none()
                             && !health_checking;
                         let fast = app.pending.is_some()
+                            || app.send_rx.is_some()
                             || app.search_rx.is_some()
                             || app.startup_rx.is_some()
                             || app.tb_import_rx.is_some()
@@ -3969,12 +4002,15 @@ impl ByaMailApp {
             },
             ComposeAction::Send => {
                 if account.smtp.is_none() {
+                    let e = "Account has no SMTP server configured. Add one in Settings › Accounts, or save a draft.".to_string();
+                    self.set_status(format!("Send failed: {e}"));
                     if let Some(c) = &mut self.compose {
-                        c.error = "Account has no SMTP server configured. Add one in Settings › Accounts, or save a draft.".into();
+                        c.error = e;
                     }
                     return;
                 }
-                if self.pending.is_some() {
+                // A delivery worker is already running for this draft.
+                if self.send_rx.is_some() {
                     return;
                 }
                 let store = self.store.clone();
@@ -4006,12 +4042,12 @@ impl ByaMailApp {
                         notify: false,
                     });
                 });
-                self.pending = Some(rx);
-                self.pending_label = "Sending…".to_string();
+                self.send_rx = Some(rx);
                 if let Some(c) = &mut self.compose {
                     c.error.clear();
                 }
                 self.start_poll(cx);
+                cx.notify();
             }
         }
     }
@@ -7410,8 +7446,6 @@ impl ByaMailApp {
             });
         });
         self.pending = Some(rx);
-        // Not "Sending…": `poll_pending` treats a `Sending` prefix as a
-        // compose send and would close an open compose window.
         self.pending_label = "Replying…".to_string();
         self.start_poll(cx);
     }
@@ -8296,12 +8330,15 @@ impl ByaMailApp {
     }
 
     fn status_bar(&self, p: &Palette) -> gpui::AnyElement {
-        let busy = self.pending.is_some();
+        let sending = self.send_rx.is_some();
+        let busy = self.pending.is_some() || sending;
         let (dot, text) = if let Some((addr, _)) = &self.copy_notice {
             (
                 p.success,
                 format!("Endereço copiado para a área de transferência: {addr}"),
             )
+        } else if sending {
+            (p.warning, "Sending…".to_string())
         } else if busy {
             (
                 p.warning,
@@ -8471,7 +8508,7 @@ impl ByaMailApp {
         let Some(state) = self.compose.as_ref() else {
             return div().into_any_element();
         };
-        let busy = self.pending_label.starts_with("Sending");
+        let busy = self.send_rx.is_some();
 
         let mut from_row = div().flex().flex_row().items_center().gap_2();
         if self.profile.accounts.len() <= 1 {
