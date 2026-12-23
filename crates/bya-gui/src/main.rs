@@ -2949,8 +2949,10 @@ impl ByaMailApp {
                         self.refresh_folders();
                     }
                 } else {
-                    self.selected_id = None;
-                    self.message = None;
+                    // Keep selected_id so refresh_messages/apply_metas_inner
+                    // can remember the removed row's position and select the
+                    // next message below (or above at the bottom) instead of
+                    // jumping back to the first message.
                     self.refresh_folders();
                     self.refresh_messages();
                 }
