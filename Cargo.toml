@@ -13,7 +13,7 @@ members = [
 
 [workspace.package]
 edition = "2021"
-version = "2.0.1"
+version = "2.0.2"
 license = "MPL-2.0"
 description = "Bya Mail: an independent Rust mail client (mail engine core)"
 
