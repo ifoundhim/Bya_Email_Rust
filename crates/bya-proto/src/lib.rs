@@ -575,7 +575,8 @@ fn quote_imap(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
-/// Extract all quoted strings from a line (for LIST parsing).
+/// Extract all quoted strings from a line (test helper).
+#[cfg(test)]
 fn quoted_strings(s: &str) -> Vec<String> {
     let mut out = Vec::new();
     let bytes: Vec<char> = s.chars().collect();
@@ -612,6 +613,70 @@ fn quoted_strings(s: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// Parse one untagged LIST response line:
+/// `* LIST (<flags>) <delimiter> <mailbox>`. Both the delimiter and the
+/// mailbox may be a quoted string, a literal (`{n}`, bytes supplied in
+/// `literal`), NIL, or an unquoted atom. Gmail quotes mailbox names, but
+/// Hostinger and Outlook.com/Hotmail send simple names such as `INBOX`
+/// or `Sent` unquoted; treating only quoted tokens as the name made the
+/// parser return the hierarchy delimiter (`/` or `.`) as the folder.
+fn parse_list_token<'a>(input: &'a str, lit: Option<&[u8]>) -> (String, &'a str) {
+    let input = input.trim_start();
+    if let Some(inner) = input.strip_prefix('"') {
+        let mut name = String::new();
+        let mut chars = inner.char_indices();
+        while let Some((i, c)) = chars.next() {
+            match c {
+                '\\' => {
+                    if let Some((_, next)) = chars.next() {
+                        name.push(next);
+                    }
+                }
+                '"' => return (name, &inner[i + 1..]),
+                _ => name.push(c),
+            }
+        }
+        return (name, "");
+    }
+    if input.starts_with('{') {
+        let name = lit
+            .map(|b| String::from_utf8_lossy(b).into_owned())
+            .unwrap_or_default();
+        let after = input.find('}').map(|i| &input[i + 1..]).unwrap_or("");
+        return (name, after);
+    }
+    let end = input.find(char::is_whitespace).unwrap_or(input.len());
+    let token = &input[..end];
+    let name = if token.eq_ignore_ascii_case("NIL") {
+        String::new()
+    } else {
+        token.to_string()
+    };
+    (name, &input[end..])
+}
+
+fn parse_list_line(line: &str, literal: Option<&[u8]>) -> Option<(String, String)> {
+    let body = line.trim_start().strip_prefix("* ")?;
+    if body.len() < 4 || !body[..4].eq_ignore_ascii_case("LIST") {
+        return None;
+    }
+    let rest = body[4..].trim_start();
+    let open = rest.find('(')?;
+    let close = rest[open..].find(')')? + open;
+    let flags = rest[open + 1..close].to_string();
+    let after_flags = rest[close + 1..].trim_start();
+    let (_delim, after_delim) = parse_list_token(after_flags, None);
+    let toks = after_delim.trim_start();
+    if toks.is_empty() {
+        return None;
+    }
+    let (name, _) = parse_list_token(toks, literal);
+    if name.is_empty() {
+        return None;
+    }
+    Some((name, flags))
 }
 
 fn b64_encode(data: &[u8]) -> String {
@@ -1034,17 +1099,17 @@ impl ImapClient {
         let resp = self.command("LIST \"\" \"*\"")?;
         resp.check()?;
         let mut out = Vec::new();
-        for line in resp.untagged("LIST") {
-            let qs = quoted_strings(line);
-            // LIST response: last quoted string is the mailbox name
-            // (first is the hierarchy delimiter).
-            if let Some(name) = qs.last() {
-                let flags = line
-                    .split_once('(')
-                    .and_then(|(_, rest)| rest.split_once(')'))
-                    .map(|(f, _)| f.to_string())
-                    .unwrap_or_default();
-                out.push((name.clone(), flags));
+        let mut literals = resp.literals.iter();
+        for line in &resp.lines {
+            // A LIST line may carry its mailbox name as a literal `{n}`;
+            // consume the matching literal in order when one is present.
+            let literal = if literal_len(line).is_some() {
+                literals.next().map(|v| v.as_slice())
+            } else {
+                None
+            };
+            if let Some(entry) = parse_list_line(line, literal) {
+                out.push(entry);
             }
         }
         Ok(out)
@@ -2053,6 +2118,49 @@ mod tests {
             quoted_strings("* LIST (\\HasNoChildren) \"/\" \"INBOX\""),
             vec!["/".to_string(), "INBOX".to_string()]
         );
+    }
+
+    #[test]
+    fn list_response_accepts_unquoted_quoted_nil_and_literal_names() {
+        // Outlook.com/Hotmail: unquoted delimiter and mailbox name.
+        assert_eq!(
+            parse_list_line(r#"* LIST (\HasNoChildren \Sent) "/" Sent"#, None),
+            Some(("Sent".to_string(), "\\HasNoChildren \\Sent".to_string()))
+        );
+        // Hostinger: unquoted simple names, quoted names with spaces.
+        assert_eq!(
+            parse_list_line(r#"* LIST (\HasChildren) "." INBOX"#, None),
+            Some(("INBOX".to_string(), "\\HasChildren".to_string()))
+        );
+        assert_eq!(
+            parse_list_line(r#"* LIST (\HasNoChildren) "/" "Arquivo Morto""#, None),
+            Some(("Arquivo Morto".to_string(), "\\HasNoChildren".to_string()))
+        );
+        // Gmail: both delimiter and name quoted.
+        assert_eq!(
+            parse_list_line(r#"* LIST (\HasNoChildren) "/" "[Gmail]/Sent Mail""#, None),
+            Some((
+                "[Gmail]/Sent Mail".to_string(),
+                "\\HasNoChildren".to_string()
+            ))
+        );
+        // Escaped quote in quoted name.
+        assert_eq!(
+            parse_list_line(r#"* LIST () "/" "A \"quoted\" name""#, None),
+            Some(("A \"quoted\" name".to_string(), String::new()))
+        );
+        // NIL delimiter.
+        assert_eq!(
+            parse_list_line(r#"* LIST (\HasNoChildren) NIL INBOX"#, None),
+            Some(("INBOX".to_string(), "\\HasNoChildren".to_string()))
+        );
+        // Literal mailbox name.
+        assert_eq!(
+            parse_list_line(r#"* LIST () "/" {5}"#, Some(b"INBOX")),
+            Some(("INBOX".to_string(), String::new()))
+        );
+        // Non-LIST untagged lines are ignored.
+        assert_eq!(parse_list_line("* 3 EXISTS", None), None);
     }
 
     // ------------------------------------------------------------ STARTTLS

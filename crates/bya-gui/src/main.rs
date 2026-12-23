@@ -2353,8 +2353,17 @@ impl ByaMailApp {
     }
 
     /// Replace the listing; returns true when the selection changed
-    /// and the new first message still needs loading.
+    /// and the newly selected message still needs loading.
     fn apply_metas_inner(&mut self, metas: Vec<MessageMeta>) -> bool {
+        // Remember where the selected row sat before the listing changed.
+        // If the selected message vanished (deleted, junked, archived,
+        // moved, filtered), fall back to that slot — the next row below —
+        // or to the last row when it was at the bottom, instead of
+        // jumping back to the top of the list.
+        let old_pos = self
+            .selected_id
+            .as_deref()
+            .and_then(|id| self.rows.iter().position(|r| self.metas[r.meta].id == id));
         self.metas = metas;
         self.sort_metas();
         self.rebuild_threads();
@@ -2364,9 +2373,20 @@ impl ByaMailApp {
             .map(|id| self.metas.iter().any(|m| &m.id == id))
             .unwrap_or(false);
         if !still {
-            self.selected_id = self.rows.first().map(|r| self.metas[r.meta].id.clone());
+            let next = old_pos
+                .and_then(|pos| selection_after_removal(pos, self.rows.len()))
+                .and_then(|i| self.rows.get(i))
+                .or_else(|| self.rows.first())
+                .map(|r| self.metas[r.meta].id.clone());
+            self.selected_id = next;
             self.message = None;
             self.reading_cache = None;
+            if let Some(id) = self.selected_id.clone() {
+                if let Some(i) = self.rows.iter().position(|r| self.metas[r.meta].id == id) {
+                    self.list_scroll
+                        .scroll_to_item(i, gpui::ScrollStrategy::Nearest);
+                }
+            }
             return self.selected_id.is_some();
         }
         self.reveal_selected();
@@ -10301,9 +10321,28 @@ fn main() {
     });
 }
 
+/// Row index to select after the row at `old_pos` disappeared from a
+/// list that now has `len` rows: the same slot (the next row below),
+/// clamped to the last row (the one above) when it was at the bottom.
+fn selection_after_removal(old_pos: usize, len: usize) -> Option<usize> {
+    (len > 0).then(|| old_pos.min(len - 1))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selection_after_removal_prefers_next_below_then_above() {
+        // Middle row deleted: stay at that index, now the next row below.
+        assert_eq!(selection_after_removal(2, 4), Some(2));
+        // Bottom row deleted: clamp to the new last row (the one above).
+        assert_eq!(selection_after_removal(3, 3), Some(2));
+        // Top row deleted: next below is now at index 0.
+        assert_eq!(selection_after_removal(0, 3), Some(0));
+        // Empty listing: nothing to select.
+        assert_eq!(selection_after_removal(0, 0), None);
+    }
 
     #[test]
     fn endpoints_parse() {
