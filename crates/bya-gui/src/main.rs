@@ -9491,6 +9491,12 @@ impl ByaMailApp {
             ))
             .child(
                 div()
+                    .text_sm()
+                    .text_color(p.muted)
+                    .child(format!("Version {}", env!("CARGO_PKG_VERSION"))),
+            )
+            .child(
+                div()
                     .text_xs()
                     .text_color(p.muted)
                     .child(format!("Profile: {}", self.profile_dir.display())),
