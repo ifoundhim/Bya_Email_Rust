@@ -1526,6 +1526,19 @@ fn fmt_sync_interval(minutes: u32) -> String {
     }
 }
 
+/// When an account has a live IMAP IDLE session, new INBOX mail arrives by
+/// push; the periodic full sync only remains as a slow safety fallback
+/// (flags/folder changes made elsewhere).
+const IDLE_SAFETY_SYNC_MINUTES: u32 = 6 * 60;
+
+fn interval_with_idle(minutes: u32, idle_active: bool) -> u32 {
+    if minutes > 0 && idle_active {
+        minutes.max(IDLE_SAFETY_SYNC_MINUTES)
+    } else {
+        minutes
+    }
+}
+
 impl GuiSettings {
     fn load(profile_dir: &Path) -> Self {
         std::fs::read_to_string(profile_dir.join("settings.json"))
@@ -1930,8 +1943,11 @@ struct ByaMailApp {
     /// Debounced-search generation + background result channel.
     search_gen: u64,
     search_rx: Option<Receiver<(u64, Vec<MessageMeta>)>>,
-    idle_rx: Option<Receiver<String>>,
+    idle_rx: Option<Receiver<bya_app::sync::IdleEvent>>,
     idle_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// Accounts currently holding an active IMAP IDLE session; their
+    /// periodic full sync is relaxed to the safety fallback.
+    idle_active_accounts: std::collections::BTreeSet<String>,
     /// Account IDs pushed by IMAP IDLE while another sync was active.
     pending_idle_accounts: Vec<String>,
     /// Deferred startup load channel (see `start_startup_load`).
@@ -2140,6 +2156,7 @@ impl ByaMailApp {
             contacts_dirty: false,
             idle_rx: None,
             idle_stop: None,
+            idle_active_accounts: std::collections::BTreeSet::new(),
             pending_idle_accounts: Vec::new(),
             pending_label: String::new(),
             pending_quiet: false,
@@ -2314,6 +2331,15 @@ impl ByaMailApp {
             .unwrap_or(self.settings.sync_interval_minutes)
     }
 
+    /// Interval actually used by the timer: accounts with an active IDLE
+    /// session fall back to a slower safety sweep instead of polling.
+    fn scheduled_sync_interval(&self, account_id: &str) -> u32 {
+        interval_with_idle(
+            self.effective_sync_interval(account_id),
+            self.idle_active_accounts.contains(account_id),
+        )
+    }
+
     /// Background sync scheduler supporting a global default interval plus
     /// optional per-account overrides. Each restart bumps `sync_timer_gen`
     /// so any previous loop exits cleanly.
@@ -2324,7 +2350,7 @@ impl ByaMailApp {
             .profile
             .accounts
             .iter()
-            .any(|a| self.effective_sync_interval(&a.id) > 0);
+            .any(|a| self.scheduled_sync_interval(&a.id) > 0);
         if !has_enabled {
             return;
         }
@@ -2334,7 +2360,7 @@ impl ByaMailApp {
             .accounts
             .iter()
             .filter_map(|a| {
-                let m = self.effective_sync_interval(&a.id);
+                let m = self.scheduled_sync_interval(&a.id);
                 (m > 0).then(|| (a.id.clone(), now + Duration::from_secs(u64::from(m) * 60)))
             })
             .collect();
@@ -2359,7 +2385,7 @@ impl ByaMailApp {
                         let mut due_ids: Vec<String> = Vec::new();
                         let mut next_due: HashMap<String, std::time::Instant> = HashMap::new();
                         for acct in &app.profile.accounts {
-                            let m = app.effective_sync_interval(&acct.id);
+                            let m = app.scheduled_sync_interval(&acct.id);
                             if m == 0 {
                                 continue;
                             }
@@ -3799,18 +3825,16 @@ impl ByaMailApp {
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
-        // IMAP IDLE push: drain pushed account IDs and sync only those
-        // accounts (queueing them if another sync is currently running).
+        // IMAP IDLE push: drain watcher events. Active/inactive sessions
+        // relax or restore the periodic sync timer; updates sync only the
+        // account that received new mail (queueing if a sync is running).
         let mut pushed: Vec<String> = Vec::new();
+        let mut idle_events: Vec<bya_app::sync::IdleEvent> = Vec::new();
         let mut disconnected = false;
         if let Some(rx) = &self.idle_rx {
             loop {
                 match rx.try_recv() {
-                    Ok(acct_id) => {
-                        if !pushed.contains(&acct_id) {
-                            pushed.push(acct_id);
-                        }
-                    }
+                    Ok(ev) => idle_events.push(ev),
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                         disconnected = true;
                         break;
@@ -3819,9 +3843,36 @@ impl ByaMailApp {
                 }
             }
         }
+        let mut idle_active_changed = false;
+        for ev in idle_events {
+            match ev {
+                bya_app::sync::IdleEvent::Update(acct_id) => {
+                    if !pushed.contains(&acct_id) {
+                        pushed.push(acct_id);
+                    }
+                }
+                bya_app::sync::IdleEvent::Active(id) => {
+                    if self.idle_active_accounts.insert(id) {
+                        idle_active_changed = true;
+                    }
+                }
+                bya_app::sync::IdleEvent::Inactive(id) => {
+                    if self.idle_active_accounts.remove(&id) {
+                        idle_active_changed = true;
+                    }
+                }
+            }
+        }
         if disconnected {
             self.idle_rx = None;
             self.idle_stop = None;
+            if !self.idle_active_accounts.is_empty() {
+                self.idle_active_accounts.clear();
+                idle_active_changed = true;
+            }
+        }
+        if idle_active_changed {
+            self.restart_sync_timer(cx);
         }
         if !pushed.is_empty() {
             if self.pending.is_some() {
@@ -10208,10 +10259,10 @@ impl ByaMailApp {
                     .child(self.toggle_row(
                         "set-idle-watch",
                         "Push mail (IMAP IDLE)",
-                        "Watch INBOX with IMAP IDLE and sync automatically when new mail arrives. Takes effect immediately.",
+                        "Watch INBOX with IMAP IDLE and sync only the account that received mail. Periodic sync stays as a slower fallback. Takes effect immediately.",
                         s.idle_watch_enabled,
                         cx,
-                        |app, _cx| {
+                        |app, cx| {
                             app.settings.idle_watch_enabled = !app.settings.idle_watch_enabled;
                             if app.settings.idle_watch_enabled {
                                 app.start_idle_watcher();
@@ -10220,8 +10271,10 @@ impl ByaMailApp {
                                     stop.store(true, std::sync::atomic::Ordering::Relaxed);
                                 }
                                 app.idle_rx = None;
+                                app.idle_active_accounts.clear();
                                 app.pending_idle_accounts.clear();
                             }
+                            app.restart_sync_timer(cx);
                             app.save_settings();
                         },
                     ))
@@ -11868,5 +11921,14 @@ mod tests {
         ]);
         assert_eq!(title, "Bya Mail — 11 new messages");
         assert_eq!(body, "Work: 2 · Personal: 1 · Sales: 4 · +2 more");
+    }
+
+    #[test]
+    fn idle_active_accounts_use_slow_safety_interval() {
+        assert_eq!(interval_with_idle(30, false), 30);
+        assert_eq!(interval_with_idle(30, true), IDLE_SAFETY_SYNC_MINUTES);
+        assert_eq!(interval_with_idle(720, true), 720);
+        assert_eq!(interval_with_idle(0, true), 0);
+        assert_eq!(interval_with_idle(0, false), 0);
     }
 }

@@ -927,14 +927,27 @@ fn sync_pop3(
     res
 }
 
+/// Event sent from the background IMAP IDLE watcher to the GUI.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IdleEvent {
+    /// An IDLE session is established on the account's INBOX.
+    Active(String),
+    /// The account has no active IDLE session (unsupported server,
+    /// connection loss, missing credentials or watcher disabled).
+    Inactive(String),
+    /// The server reported a mailbox change; sync only this account.
+    Update(String),
+}
+
 /// Background IMAP IDLE watcher (INBOX only): spawns one lightweight
 /// thread per IMAP account so IDLE on a quiet account never blocks push
-/// alerts on the other accounts. Sends the `account_id` that received a
-/// push notification. Exits when `stop` is set or `tx` is dropped.
+/// alerts on the other accounts. Reports which accounts have an active
+/// push session and which account received a mailbox update. Exits when
+/// `stop` is set or `tx` is dropped.
 pub fn watch_imap(
     profile_dir: &Path,
     profile: &Profile,
-    tx: std::sync::mpsc::Sender<String>,
+    tx: std::sync::mpsc::Sender<IdleEvent>,
     stop: Arc<AtomicBool>,
 ) {
     let accounts: Vec<Account> = profile
@@ -960,18 +973,31 @@ pub fn watch_imap(
                 }
             }
             let Some(cfg) = &acc.imap else { return };
+            let mut active = false;
             loop {
                 if stop.load(Ordering::Relaxed) {
                     return;
                 }
                 // Accounts without credentials yet: sleep quietly instead of hammering.
                 if cfg.oauth.is_none() && cfg.password().is_none() {
+                    if active {
+                        active = false;
+                        if tx.send(IdleEvent::Inactive(acc.id.clone())).is_err() {
+                            return;
+                        }
+                    }
                     if sleep_interruptible(std::time::Duration::from_secs(300), &stop) {
                         return;
                     }
                     continue;
                 }
                 let Ok(mut client) = connect_imap_timeout(cfg, SYNC_IO_TIMEOUT) else {
+                    if active {
+                        active = false;
+                        if tx.send(IdleEvent::Inactive(acc.id.clone())).is_err() {
+                            return;
+                        }
+                    }
                     if sleep_interruptible(std::time::Duration::from_secs(60), &stop) {
                         return;
                     }
@@ -979,6 +1005,12 @@ pub fn watch_imap(
                 };
                 if authenticate_imap(&mut client, cfg, &dir).is_err() {
                     let _ = client.logout();
+                    if active {
+                        active = false;
+                        if tx.send(IdleEvent::Inactive(acc.id.clone())).is_err() {
+                            return;
+                        }
+                    }
                     if sleep_interruptible(std::time::Duration::from_secs(120), &stop) {
                         return;
                     }
@@ -988,17 +1020,31 @@ pub fn watch_imap(
                 if !caps.iter().any(|c| c.eq_ignore_ascii_case("IDLE")) {
                     let _ = client.logout();
                     // No IDLE support on this server: rely on interval sync.
+                    let _ = tx.send(IdleEvent::Inactive(acc.id.clone()));
                     return;
                 }
                 if client.select("INBOX").is_err() {
                     let _ = client.logout();
+                    if active {
+                        active = false;
+                        if tx.send(IdleEvent::Inactive(acc.id.clone())).is_err() {
+                            return;
+                        }
+                    }
                     if sleep_interruptible(std::time::Duration::from_secs(60), &stop) {
                         return;
                     }
                     continue;
                 }
+                if !active {
+                    if tx.send(IdleEvent::Active(acc.id.clone())).is_err() {
+                        let _ = client.logout();
+                        return;
+                    }
+                    active = true;
+                }
                 // Keep the authenticated INBOX session alive across
-                // server keepalives (`* OK Still here`) instead of
+                // mailbox updates and server keepalives instead of
                 // reconnecting and re-authenticating every cycle.
                 loop {
                     if stop.load(Ordering::Relaxed) {
@@ -1007,17 +1053,22 @@ pub fn watch_imap(
                     }
                     match client.idle_interruptible(Duration::from_secs(25 * 60), Some(&stop)) {
                         Ok(lines) if lines.iter().any(|l| is_idle_mailbox_update(l)) => {
-                            let _ = client.logout();
-                            if stop.load(Ordering::Relaxed) || tx.send(acc.id.clone()).is_err() {
+                            if tx.send(IdleEvent::Update(acc.id.clone())).is_err() {
+                                let _ = client.logout();
                                 return;
                             }
-                            break;
                         }
                         Ok(_) => {
                             // Keepalive or renewal timeout: stay connected and re-IDLE.
                         }
                         Err(_) => {
                             let _ = client.logout();
+                            if active {
+                                active = false;
+                                if tx.send(IdleEvent::Inactive(acc.id.clone())).is_err() {
+                                    return;
+                                }
+                            }
                             if sleep_interruptible(std::time::Duration::from_secs(30), &stop) {
                                 return;
                             }

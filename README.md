@@ -209,9 +209,11 @@ persisted in `settings.json`; Light uses soft daylight tones, Dark uses night to
   as the CLI — the two front-ends are interchangeable.
 - Background sync (Settings → General → Background sync): every
   account is checked on a timer (Off/5/10/15/30/60 min — Thunderbird's
-  biff interval); new mail raises a macOS notification (fixed
-  identifier, so it replaces rather than stacks). IDLE push and the
-  startup sync notify too; the manual Get Messages button stays quiet.
+  biff interval); accounts with a live IMAP IDLE session are synced
+  by push and only fall back to a slow safety sweep, while non-IDLE
+  servers keep the normal timer. New mail raises a macOS notification
+  (fixed identifier, so it replaces rather than stacks). IDLE push and
+  the startup sync notify too; the manual Get Messages button stays quiet.
 
 ## Quick start
 
