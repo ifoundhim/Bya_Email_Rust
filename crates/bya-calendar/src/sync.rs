@@ -73,7 +73,7 @@ pub(crate) fn sync_account_with_client(
             .join("Calendars")
             .join(format!("{local_id}.caldav.json"));
         let mut state = load_state(&state_path);
-        let initial = state.sync_token.is_none();
+        let mut initial = state.sync_token.is_none();
         let mut cal = existing
             .iter()
             .find(|c| c.id == local_id)
@@ -86,7 +86,16 @@ pub(crate) fn sync_account_with_client(
         if !remote.display_name.is_empty() {
             cal.name = remote.display_name.clone();
         }
-        let report = client.sync_collection(&remote.href, state.sync_token.as_deref())?;
+        let report = match client.sync_collection(&remote.href, state.sync_token.as_deref()) {
+            Ok(r) => r,
+            Err(e) if !initial && (e.contains("valid-sync-token") || e.contains("HTTP 410")) => {
+                // Expired sync-token (RFC 6578): clear token and retry full sync once.
+                state.sync_token = None;
+                initial = true;
+                client.sync_collection(&remote.href, None)?
+            }
+            Err(e) => return Err(e),
+        };
         let mut changes = report.changes;
         for ch in &mut changes {
             if !ch.deleted && ch.ics.is_none() {
@@ -97,9 +106,13 @@ pub(crate) fn sync_account_with_client(
             cal.events.clear();
             state.href_uids.clear();
         }
-        total += apply_changes(&mut cal.events, &mut state.href_uids, &changes);
-        if let Some(tok) = &report.sync_token {
-            state.sync_token = Some(tok.clone());
+        let (applied, parse_failures) =
+            apply_changes(&mut cal.events, &mut state.href_uids, &changes);
+        total += applied;
+        if parse_failures == 0 {
+            if let Some(tok) = &report.sync_token {
+                state.sync_token = Some(tok.clone());
+            }
         }
         store.save(&cal)?;
         save_state(&state_path, &state)?;
@@ -110,14 +123,25 @@ pub(crate) fn sync_account_with_client(
 fn local_id(account_id: &str, href: &str) -> String {
     // Last TWO segments: Google calendars all end in /events/, so the
     // last segment alone collides across calendars (and would reuse
-    // another calendar's sync-token, which Google rejects).
+    // another calendar's sync-token, which Google rejects). Append a
+    // short hash of the full href so stems differing only in punctuation
+    // (e.g. `a.b` vs `a-b`) never collide.
     let mut segments = href
         .trim_end_matches('/')
         .rsplit('/')
         .filter(|s| !s.is_empty());
     let stem = segments.next().unwrap_or(href);
     let parent = segments.next().unwrap_or("");
-    slugify(&format!("{account_id}-{parent}-{stem}"))
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in href.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!(
+        "{}-{:08x}",
+        slugify(&format!("{account_id}-{parent}-{stem}")),
+        (h & 0xffff_ffff) as u32
+    )
 }
 
 fn load_state(path: &Path) -> CalDavState {
@@ -132,19 +156,20 @@ fn save_state(path: &Path, state: &CalDavState) -> Result<(), String> {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let bytes = serde_json::to_vec_pretty(state).map_err(|e| e.to_string())?;
-    std::fs::write(path, bytes).map_err(|e| e.to_string())
+    bya_core::write_atomic(path, &bytes).map_err(|e| e.to_string())
 }
 
 /// Apply report changes to local events. Upserts replace by UID;
 /// stale UIDs previously mapped to a re-reported href are dropped;
 /// deletes (`ics: None`) remove every UID mapped to the href.
-/// Returns the number of changes applied.
+/// Returns `(changes_applied, parse_failures)`.
 fn apply_changes(
     events: &mut Vec<CalendarEvent>,
     href_uids: &mut HashMap<String, Vec<String>>,
     changes: &[MemberChange],
-) -> usize {
+) -> (usize, usize) {
     let mut applied = 0usize;
+    let mut parse_failures = 0usize;
     for change in changes {
         if change.deleted {
             if let Some(uids) = href_uids.remove(&change.href) {
@@ -153,6 +178,7 @@ fn apply_changes(
             applied += 1;
         } else if let Some(text) = &change.ics {
             let Ok(parsed) = parse_ics(text) else {
+                parse_failures += 1;
                 continue;
             };
             let new_uids: Vec<String> = parsed.events.iter().map(|e| e.uid.clone()).collect();
@@ -174,7 +200,7 @@ fn apply_changes(
             applied += 1;
         }
     }
-    applied
+    (applied, parse_failures)
 }
 
 #[cfg(test)]
@@ -210,7 +236,7 @@ mod tests {
                 deleted: true,
             },
         ];
-        assert_eq!(apply_changes(&mut events, &mut map, &changes), 2);
+        assert_eq!(apply_changes(&mut events, &mut map, &changes), (2, 0));
         assert_eq!(events.len(), 2);
         assert!(events
             .iter()

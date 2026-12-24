@@ -83,26 +83,37 @@ struct Args {
 }
 
 impl Args {
-    fn parse(argv: &[String]) -> Args {
+    fn parse(argv: &[String], bool_flags: &[&str]) -> Args {
         let mut a = Args::default();
         let mut i = 0;
+        let mut end_opts = false;
         while i < argv.len() {
             let tok = &argv[i];
-            if let Some(long) = tok.strip_prefix("--") {
-                if let Some((k, v)) = long.split_once('=') {
-                    a.opts.entry(k.to_string()).or_default().push(v.to_string());
-                } else if i + 1 < argv.len() && !argv[i + 1].starts_with("--") {
-                    a.opts
-                        .entry(long.to_string())
-                        .or_default()
-                        .push(argv[i + 1].clone());
-                    i += 1;
-                } else {
-                    a.flags.push(long.to_string());
-                }
-            } else {
-                a.pos.push(tok.clone());
+            if !end_opts && tok == "--" {
+                end_opts = true;
+                i += 1;
+                continue;
             }
+            if !end_opts {
+                if let Some(long) = tok.strip_prefix("--") {
+                    if let Some((k, v)) = long.split_once('=') {
+                        a.opts.entry(k.to_string()).or_default().push(v.to_string());
+                    } else if bool_flags.contains(&long) {
+                        a.flags.push(long.to_string());
+                    } else if i + 1 < argv.len() {
+                        a.opts
+                            .entry(long.to_string())
+                            .or_default()
+                            .push(argv[i + 1].clone());
+                        i += 1;
+                    } else {
+                        a.flags.push(long.to_string());
+                    }
+                    i += 1;
+                    continue;
+                }
+            }
+            a.pos.push(tok.clone());
             i += 1;
         }
         a
@@ -344,6 +355,10 @@ fn main() -> ExitCode {
     let mut i = 0;
     while i < argv.len() {
         match argv[i].as_str() {
+            s if s.starts_with("--profile=") => {
+                profile = Some(s["--profile=".len()..].to_string());
+                i += 1;
+            }
             "--profile" if i + 1 < argv.len() => {
                 profile = Some(argv[i + 1].clone());
                 i += 2;
@@ -389,14 +404,65 @@ fn main() -> ExitCode {
     }
 }
 
+fn create_private_file(path: &Path) -> io::Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+        Ok(f)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::File::create(path)
+    }
+}
+
 fn run(ctx: &Ctx, argv: &[String]) -> CliResult<()> {
     let cmd = argv[0].as_str();
-    let args = Args::parse(&argv[1..]);
+    let bool_flags: &[&str] = match cmd {
+        "account" => &["oauth-builtin", "password-stdin", "include-all-mail"],
+        "sync" => &["imap", "pop3", "calendar", "delete-from-server"],
+        "mail" => &[
+            "raw",
+            "expunge",
+            "seen",
+            "unseen",
+            "flagged",
+            "unflagged",
+            "answered",
+            "deleted",
+            "draft",
+            "unread",
+            "all",
+            "dry-run",
+        ],
+        "compose" => &["draft", "send-later"],
+        "filter" => &["disabled", "any", "dry-run"],
+        "import-thunderbird" | "import-thunderbird-mail" => {
+            &["accounts-only", "mail-only", "force"]
+        }
+        _ => &["dry-run", "force", "json"],
+    };
+    let args = Args::parse(&argv[1..], bool_flags);
+    if matches!(cmd, "folder" | "mail" | "import-mbox" | "export-mbox" | "tui") {
+        if let Some(acc_arg) = args.opt("account") {
+            let profile = ctx.load_profile();
+            if profile.account(acc_arg).is_none() {
+                return Err(usage_err(&format!("no such account '{}'", acc_arg)));
+            }
+        }
+    }
     match cmd {
         "init" => {
             ctx.store.init()?;
             ctx.load_profile().save(&ctx.profile_dir)?;
-            let _ = AddressBook::load(&ctx.profile_dir).save(&ctx.profile_dir);
+            AddressBook::load(&ctx.profile_dir).save(&ctx.profile_dir)?;
             ctx.out(&format!(
                 "initialized Bya Mail profile at {}",
                 ctx.profile_dir.display()
@@ -419,16 +485,19 @@ fn run(ctx: &Ctx, argv: &[String]) -> CliResult<()> {
             if !ctx.store.folder_exists(&folder) {
                 ctx.store.create_folder(&folder)?;
             }
-            let data = std::fs::read(file)?;
-            let n = ctx.store.import_mbox(&folder, &data)?;
+            let f = std::fs::File::open(file)?;
+            let mut reader = io::BufReader::new(f);
+            let n = ctx.store.import_mbox_reader(&folder, &mut reader)?;
             ctx.out(&format!("imported {} messages into {}", n, folder));
             Ok(())
         }
         "export-mbox" => {
             let folder = ctx.folder_arg(&args);
             let out = args.need("out")?;
-            let bytes = ctx.store.export_mbox(&folder)?;
-            std::fs::write(out, &bytes)?;
+            let f = create_private_file(Path::new(out))?;
+            let mut w = io::BufWriter::new(f);
+            ctx.store.export_mbox_to(&folder, &mut w)?;
+            w.flush()?;
             ctx.out(&format!("exported {} to {}", folder, out));
             Ok(())
         }
@@ -644,6 +713,7 @@ fn account_cmd(ctx: &Ctx, args: &Args) -> CliResult<()> {
                 .filter(|s| !s.is_empty())
             {
                 let password = if let Some(v) = args.opt("password") {
+                    eprintln!("warning: --password exposes secrets in process arguments/history; prefer --password-stdin or --password-env");
                     v.to_string()
                 } else if args.has("password-stdin") {
                     let mut line = String::new();
@@ -1049,10 +1119,7 @@ fn mail_cmd(ctx: &Ctx, args: &Args) -> CliResult<()> {
             let limit: usize = args.opt("limit").and_then(|s| s.parse().ok()).unwrap_or(50);
             let mut metas: Vec<MessageMeta> = match folder {
                 Some(f) => ctx.store.list_messages(&f)?,
-                None => ctx
-                    .store
-                    .list_messages(&ctx.folder_arg(args))
-                    .unwrap_or_default(),
+                None => ctx.store.list_messages(&ctx.folder_arg(args))?,
             };
             if args.has("unread") {
                 metas.retain(|m| m.is_unread());
@@ -1770,7 +1837,9 @@ fn sync_cmd(ctx: &Ctx, args: &Args) -> CliResult<()> {
         delete_from_server: args.has("delete-from-server"),
     };
     bya_app::sync::sync_accounts(&ctx.store, &ctx.profile_dir, &accounts, &opts, &mut |ev| {
-        ctx.out(&ev.to_string())
+        if !matches!(ev, bya_app::sync::SyncEvent::AccountStarted { .. }) {
+            ctx.out(&ev.to_string());
+        }
     })?;
     Ok(())
 }
@@ -1851,7 +1920,11 @@ fn addressbook_cmd(ctx: &Ctx, args: &Args) -> CliResult<()> {
         "export" => {
             let vcard = ab.to_vcard();
             match args.pos.get(1) {
-                Some(p) if p != "-" => std::fs::write(p, &vcard)?,
+                Some(p) if p != "-" => {
+                    let mut f = create_private_file(Path::new(p))?;
+                    f.write_all(vcard.as_bytes())?;
+                    f.flush()?;
+                }
                 _ => print!("{}", vcard),
             }
             Ok(())

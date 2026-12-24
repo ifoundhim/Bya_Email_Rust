@@ -113,25 +113,13 @@ fn b64url_nopad(data: &[u8]) -> String {
     out
 }
 
-/// PKCE verifier from OS randomness (43 chars, RFC 7636 minimum length).
+/// PKCE verifier from OS CSPRNG (43 chars, RFC 7636 minimum length).
 fn pkce_verifier() -> String {
     let mut buf = [0u8; 32];
-    let filled = std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut buf))
-        .is_ok();
-    if !filled {
-        // Fallback mixer (still unique-timestamped); /dev/urandom should
-        // exist on every supported platform, incl. Windows via Git Bash —
-        // on native Windows this path is only a best-effort fallback.
-        let seed = now_unix() as u64 ^ (std::process::id() as u64) << 32;
-        let mut x = seed;
-        for b in buf.iter_mut() {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            *b = (x & 0xff) as u8;
-        }
-    }
+    rustls::crypto::aws_lc_rs::default_provider()
+        .secure_random
+        .fill(&mut buf)
+        .expect("OS CSPRNG unavailable for OAuth PKCE/state");
     b64url_nopad(&buf)
 }
 
@@ -237,6 +225,20 @@ fn key_for(cfg: &ServerConfig) -> String {
     format!("{}:{}:{}", cfg.host, cfg.port, cfg.username)
 }
 
+fn lock_token_store(path: &Path) -> std::io::Result<std::fs::File> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let lock_path = path.with_extension("lock");
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(lock_path)?;
+    f.lock()?;
+    Ok(f)
+}
+
 impl TokenStore {
     fn load(path: &Path) -> TokenStore {
         match std::fs::read(path) {
@@ -244,25 +246,46 @@ impl TokenStore {
             Err(_) => TokenStore::default(),
         }
     }
+    fn load_strict(path: &Path) -> std::io::Result<TokenStore> {
+        match std::fs::read(path) {
+            Ok(b) => serde_json::from_slice(&b)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(TokenStore::default()),
+            Err(e) => Err(e),
+        }
+    }
     fn save(&self, path: &Path) -> std::io::Result<()> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let bytes = serde_json::to_vec_pretty(self).unwrap_or_default();
+        let bytes = serde_json::to_vec_pretty(self)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
         #[cfg(unix)]
         {
-            use std::os::unix::fs::OpenOptionsExt;
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
             let mut f = std::fs::OpenOptions::new()
                 .write(true)
                 .create(true)
                 .truncate(true)
                 .mode(0o600)
-                .open(path)?;
+                .open(&tmp)?;
+            let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
             f.write_all(&bytes)?;
+            f.sync_all()?;
+            drop(f);
+            std::fs::rename(&tmp, path)?;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
             Ok(())
         }
         #[cfg(not(unix))]
-        std::fs::write(path, bytes)
+        {
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(&bytes)?;
+            f.sync_all()?;
+            drop(f);
+            std::fs::rename(&tmp, path)
+        }
     }
     pub fn put(&mut self, cfg: &ServerConfig, entry: TokenEntry) {
         self.entries.insert(key_for(cfg), entry);
@@ -292,7 +315,8 @@ pub fn save_tokens(
     expires_at: i64,
 ) -> ProtoResult<()> {
     let path = store_path(profile_dir);
-    let mut store = TokenStore::load(&path);
+    let _lock = lock_token_store(&path).map_err(ProtoError::Io)?;
+    let mut store = TokenStore::load_strict(&path).map_err(ProtoError::Io)?;
     store.put(
         cfg,
         TokenEntry {
@@ -447,7 +471,8 @@ pub fn bearer_token(cfg: &ServerConfig, profile_dir: &Path) -> ProtoResult<Strin
         .as_ref()
         .ok_or_else(|| ProtoError::Protocol("server has no OAuth config".into()))?;
     let path = store_path(profile_dir);
-    let mut store = TokenStore::load(&path);
+    let _lock = lock_token_store(&path).map_err(ProtoError::Io)?;
+    let mut store = TokenStore::load_strict(&path).map_err(ProtoError::Io)?;
     let key = key_for(cfg);
     let now = now_unix();
     let entry = store.entries.get(&key).cloned().unwrap_or_default();
@@ -606,7 +631,12 @@ fn post_token(provider: OAuthProvider, params: &[(String, String)]) -> ProtoResu
     let ep = endpoints(provider);
     let body = form_encode(params);
     let connector = native_tls::TlsConnector::new().map_err(|e| ProtoError::Auth(e.to_string()))?;
-    let tcp = std::net::TcpStream::connect((ep.token_host, 443)).map_err(ProtoError::Io)?;
+    let tcp = crate::tcp_connect_timeout(ep.token_host, 443, Duration::from_secs(30))
+        .map_err(ProtoError::Io)?;
+    tcp.set_read_timeout(Some(Duration::from_secs(30)))
+        .map_err(ProtoError::Io)?;
+    tcp.set_write_timeout(Some(Duration::from_secs(30)))
+        .map_err(ProtoError::Io)?;
     let mut tls = connector
         .connect(ep.token_host, tcp)
         .map_err(|e| ProtoError::Auth(e.to_string()))?;
@@ -619,12 +649,19 @@ fn post_token(provider: OAuthProvider, params: &[(String, String)]) -> ProtoResu
     );
     tls.write_all(req.as_bytes()).map_err(ProtoError::Io)?;
     let mut raw = Vec::new();
-    tls.read_to_end(&mut raw).map_err(ProtoError::Io)?;
-    let text = String::from_utf8_lossy(&raw).into_owned();
-    let (head, body) = match text.split_once("\r\n\r\n") {
-        Some((h, b)) => (h.to_string(), b.to_string()),
-        None => return Err(ProtoError::Protocol("malformed HTTPS response".into())),
-    };
+    const MAX_TOKEN_RESPONSE: u64 = 1024 * 1024;
+    tls.take(MAX_TOKEN_RESPONSE + 1)
+        .read_to_end(&mut raw)
+        .map_err(ProtoError::Io)?;
+    if raw.len() as u64 > MAX_TOKEN_RESPONSE {
+        return Err(ProtoError::Protocol("token response too large".into()));
+    }
+    let sep = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| ProtoError::Protocol("malformed HTTPS response".into()))?;
+    let head = String::from_utf8_lossy(&raw[..sep]).into_owned();
+    let body_bytes = &raw[sep + 4..];
     let status: u32 = head
         .split_whitespace()
         .nth(1)
@@ -634,9 +671,9 @@ fn post_token(provider: OAuthProvider, params: &[(String, String)]) -> ProtoResu
         .to_ascii_lowercase()
         .contains("transfer-encoding: chunked")
     {
-        decode_chunked(&body)
+        String::from_utf8_lossy(&decode_chunked_bytes(body_bytes)).into_owned()
     } else {
-        body
+        String::from_utf8_lossy(body_bytes).into_owned()
     };
     let parsed = parse_token_response(&decoded).map_err(ProtoError::Auth)?;
     if status != 200 {
@@ -645,22 +682,30 @@ fn post_token(provider: OAuthProvider, params: &[(String, String)]) -> ProtoResu
     Ok(parsed)
 }
 
-fn decode_chunked(s: &str) -> String {
-    let mut out = String::new();
+fn decode_chunked_bytes(s: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
     let mut rest = s;
-    while let Some(nl) = rest.find("\r\n") {
-        let size = usize::from_str_radix(rest[..nl].trim().split(';').next().unwrap_or("0"), 16)
+    while let Some(nl) = rest.windows(2).position(|w| w == b"\r\n") {
+        let size_str = String::from_utf8_lossy(&rest[..nl]);
+        let size = usize::from_str_radix(size_str.trim().split(';').next().unwrap_or("0"), 16)
             .unwrap_or(0);
         if size == 0 {
             break;
         }
         let start = nl + 2;
-        let end = (start + size).min(rest.len());
-        out.push_str(&rest[start..end]);
-        rest = &rest[end.min(rest.len())..];
-        rest = rest.strip_prefix("\r\n").unwrap_or(rest);
+        let Some(end) = start.checked_add(size).filter(|&e| e <= rest.len()) else {
+            break;
+        };
+        out.extend_from_slice(&rest[start..end]);
+        rest = &rest[end..];
+        rest = rest.strip_prefix(b"\r\n").unwrap_or(rest);
     }
     out
+}
+
+#[cfg(test)]
+fn decode_chunked(s: &str) -> String {
+    String::from_utf8_lossy(&decode_chunked_bytes(s.as_bytes())).into_owned()
 }
 
 // ---------------------------------------------------------------- loopback flow

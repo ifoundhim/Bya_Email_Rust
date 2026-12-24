@@ -54,15 +54,44 @@ fn folder_leaf(folder: &str) -> String {
 }
 
 /// Junk/Spam folders, including localized/server variants such as
-/// `INBOX_Junk`, `Lixo Eletrônico` or `Spam`.
+/// `INBOX_Junk`, `Lixo Eletrônico` or `Spam`. Uses exact/token matching
+/// so folders like `Not Spam` or `Anti-Spam Rules` are not excluded.
 fn is_junk_folder(folder: &str) -> bool {
     if special_folder(folder) == Some(SpecialFolder::Junk) {
         return true;
     }
     let leaf = folder_leaf(folder);
-    ["junk", "spam", "lixo", "indesejado", "quarentena"]
+    if matches!(
+        leaf.as_str(),
+        "junk"
+            | "spam"
+            | "lixo"
+            | "lixo eletrônico"
+            | "lixo eletronico"
+            | "indesejado"
+            | "indesejados"
+            | "e-mail indesejado"
+            | "email indesejado"
+            | "quarentena"
+            | "quarantine"
+            | "bulk"
+            | "bulk mail"
+    ) {
+        return true;
+    }
+    let tokens: Vec<&str> = leaf
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if tokens
         .iter()
-        .any(|k| leaf.contains(k))
+        .any(|t| matches!(*t, "not" | "no" | "anti" | "non" | "não" | "nao"))
+    {
+        return false;
+    }
+    tokens
+        .iter()
+        .any(|t| matches!(*t, "junk" | "spam" | "quarentena" | "quarantine"))
 }
 
 /// Deleted-mail folders, including localized Gmail/Outlook names

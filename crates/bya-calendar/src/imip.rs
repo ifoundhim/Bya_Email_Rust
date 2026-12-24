@@ -109,6 +109,11 @@ pub fn parse_invitation(ics: &str) -> Result<Invitation, String> {
             continue;
         }
         if upper == "BEGIN:VEVENT" {
+            if saw_event {
+                // Only inspect the first VEVENT so attendees from unrelated
+                // events in the same calendar are never merged together.
+                break;
+            }
             in_event = true;
             saw_event = true;
             continue;
@@ -167,13 +172,22 @@ pub fn build_reply(
     partstat: &str,
     dtstamp: i64,
 ) -> String {
+    let strip_ctl = |s: &str| s.replace(['\r', '\n', '\0'], "");
+    let fmt_param = |s: &str| {
+        let clean = s.replace(['\r', '\n', '\0', '"'], "");
+        if clean.contains([';', ':', ',', ' ']) {
+            format!("\"{}\"", clean)
+        } else {
+            clean
+        }
+    };
     let mut lines: Vec<String> = vec![
         "BEGIN:VCALENDAR".into(),
         "VERSION:2.0".into(),
         "PRODID:-//Bya Mail//Calendar//EN".into(),
         "METHOD:REPLY".into(),
         "BEGIN:VEVENT".into(),
-        format!("UID:{}", inv.uid),
+        format!("UID:{}", strip_ctl(&inv.uid)),
         // RFC 5546: the reply's SEQUENCE lets the organizer correlate it
         // with the revision of the request being answered.
         format!("SEQUENCE:{}", inv.sequence),
@@ -184,20 +198,20 @@ pub fn build_reply(
     // DTEND may be absent (DURATION-based events); an empty line would be
     // an invalid content line.
     if !inv.dtstart.is_empty() {
-        lines.push(inv.dtstart.clone());
+        lines.push(strip_ctl(&inv.dtstart));
     }
     if !inv.dtend.is_empty() {
-        lines.push(inv.dtend.clone());
+        lines.push(strip_ctl(&inv.dtend));
     }
     let mut org = "ORGANIZER".to_string();
     if !inv.organizer.cn.is_empty() {
-        org.push_str(&format!(";CN={}", escape(&inv.organizer.cn)));
+        org.push_str(&format!(";CN={}", fmt_param(&inv.organizer.cn)));
     }
-    org.push_str(&format!(":mailto:{}", inv.organizer.email));
+    org.push_str(&format!(":mailto:{}", strip_ctl(&inv.organizer.email)));
     lines.push(org);
     let mut att = "ATTENDEE".to_string();
     if let Some(cn) = from_cn.filter(|c| !c.is_empty()) {
-        att.push_str(&format!(";CN={}", escape(cn)));
+        att.push_str(&format!(";CN={}", fmt_param(cn)));
     }
     // Carry the local attendee's ROLE (chair, non-participant) when the
     // invitation lists us; REQ-PARTICIPANT otherwise.
@@ -210,7 +224,9 @@ pub fn build_reply(
         .unwrap_or("REQ-PARTICIPANT");
     att.push_str(&format!(
         ";ROLE={};PARTSTAT={}:mailto:{}",
-        role, partstat, from_email
+        strip_ctl(role),
+        strip_ctl(partstat),
+        strip_ctl(from_email)
     ));
     lines.push(att);
     lines.push("END:VEVENT".into());
@@ -295,11 +311,8 @@ impl InviteStore {
         if let Some(dir) = self.path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         }
-        std::fs::write(
-            &self.path,
-            serde_json::to_string_pretty(&self.records).map_err(|e| e.to_string())?,
-        )
-        .map_err(|e| e.to_string())
+        let json = serde_json::to_string_pretty(&self.records).map_err(|e| e.to_string())?;
+        bya_core::write_atomic(&self.path, json.as_bytes()).map_err(|e| e.to_string())
     }
 }
 

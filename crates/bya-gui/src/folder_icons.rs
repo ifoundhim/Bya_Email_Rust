@@ -13,22 +13,33 @@
 /// Asset path for a folder icon, picked by Thunderbird special-folder
 /// semantics and common localised names.
 pub fn folder_icon_path(name: &str) -> &'static str {
-    let n = name.to_ascii_lowercase();
-    if n.contains("inbox") || n.contains("entrada") {
+    let lower = name.to_ascii_lowercase();
+    let leaf = lower.rsplit('/').next().unwrap_or(&lower).trim();
+    let tokens: Vec<&str> = leaf
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    let has = |words: &[&str]| {
+        words.iter().any(|w| leaf == *w || tokens.contains(w))
+    };
+    let negated = tokens
+        .iter()
+        .any(|t| matches!(*t, "not" | "no" | "non" | "anti" | "não" | "nao"));
+    if has(&["inbox", "entrada", "caixa de entrada"]) {
         "icons/folder-icons/inbox.png"
-    } else if n.contains("draft") || n.contains("rascunho") {
+    } else if has(&["draft", "drafts", "rascunho", "rascunhos"]) {
         "icons/folder-icons/drafts.png"
-    } else if n.contains("sent") || n.contains("enviad") {
+    } else if has(&["sent", "enviado", "enviados", "enviadas"]) {
         "icons/folder-icons/sent.png"
-    } else if n.contains("junk") || n.contains("spam") {
+    } else if !negated && has(&["junk", "spam", "lixo eletrônico", "lixo eletronico"]) {
         "icons/folder-icons/spam.png"
-    } else if n.contains("trash") || n.contains("lixeira") || n.contains("deleted") {
+    } else if has(&["trash", "lixeira", "deleted", "excluídos", "excluidos"]) {
         "icons/folder-icons/trash.png"
-    } else if n.contains("archive") || n.contains("arquivo morto") {
+    } else if has(&["archive", "archived", "arquivo morto", "arquivo"]) {
         "icons/folder-icons/archive.png"
-    } else if n.contains("outbox") || n.contains("saved") {
+    } else if has(&["outbox", "saved", "caixa de saída", "caixa de saida"]) {
         "icons/folder-icons/outbox.png"
-    } else if n.contains("defer") || n.contains("snooz") || n.contains("adiad") {
+    } else if has(&["deferred", "snoozed", "adiados", "adiadas"]) {
         "icons/folder-icons/clock.png"
     } else {
         "icons/folder-icons/folder.png"

@@ -387,6 +387,18 @@ fn parse_uid_entry(entry: &str) -> Option<(String, u32, u32)> {
     Some((remote.to_string(), uv.parse().ok()?, uid.parse().ok()?))
 }
 
+/// Merge server-side syncable flags (`SEEN`, `ANSWERED`, `FLAGGED`) into
+/// the message's current local flags so local-only bits (`DRAFT`, `DELETED`)
+/// are never clobbered.
+fn merge_syncable_flags(store: &Store, local: &str, key: &str, server: Flags) -> Flags {
+    let cur = store
+        .flags_by_key(local)
+        .ok()
+        .and_then(|m| m.get(key).copied())
+        .unwrap_or(Flags::default());
+    Flags((cur.0 & !SYNCABLE_BITS) | syncable_flags(server).0)
+}
+
 /// Find the (remote folder, uidvalidity, uid) tracking `key`, if any.
 fn reverse_lookup(uidmap: &UidMap, key: &str) -> Option<(String, u32, u32)> {
     uidmap
@@ -467,13 +479,17 @@ fn find_dst_uid(
 ) -> Option<(u32, u32)> {
     let mid = store.read_message(dst_local, key).ok()?.message_id?;
     let mid = mid.trim().trim_matches(['<', '>']);
-    if mid.is_empty() || mid.contains(char::is_whitespace) {
+    if mid.is_empty()
+        || !mid
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && !matches!(b, b'"' | b'\\' | b'(' | b')' | b'{' | b'}' | b'*' | b']' | b'['))
+    {
         return None;
     }
     let info = client.select(dst_remote).ok()?;
     let uv = info.uidvalidity.unwrap_or(0);
     let found = client
-        .search_uids(&format!("HEADER Message-ID {}", mid))
+        .search_uids(&format!("HEADER Message-ID \"{}\"", mid))
         .unwrap_or_default();
     let _ = client.select(src_remote);
     found
@@ -571,8 +587,11 @@ pub fn execute_folder_ops(
                     None => done.push(entry.seq),
                     Some(remote) => {
                         if client.delete_folder(&remote).is_ok() {
-                            let prefix = format!("{}#", remote);
-                            uidmap.entries.retain(|k, _| !k.starts_with(&prefix));
+                            uidmap.entries.retain(|k, _| {
+                                parse_uid_entry(k)
+                                    .map(|(entry_remote, _, _)| entry_remote != remote)
+                                    .unwrap_or(true)
+                            });
                             state.folders.remove(&remote);
                             done.push(entry.seq);
                         }
@@ -605,6 +624,34 @@ pub fn execute_message_ops(
     state: &mut CondstoreState,
     local_locations: &mut HashMap<String, (String, Flags)>,
 ) -> usize {
+    execute_message_ops_for(
+        store,
+        client,
+        caps,
+        remote_list,
+        src_remote,
+        uidmap,
+        state,
+        local_locations,
+        None,
+    )
+}
+
+/// Like [`execute_message_ops`], scoped to `account_id` so a cross-account
+/// local move never moves the source server's message into an unrelated
+/// folder of the same leaf name on the source account.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_message_ops_for(
+    store: &Store,
+    client: &mut ImapClient,
+    caps: &[String],
+    remote_list: &[String],
+    src_remote: &str,
+    uidmap: &mut UidMap,
+    state: &mut CondstoreState,
+    local_locations: &mut HashMap<String, (String, Flags)>,
+    account_id: Option<&str>,
+) -> usize {
     let mut done: Vec<u64> = Vec::new();
     for entry in store.journal_ops() {
         let key = match &entry.op {
@@ -626,6 +673,23 @@ pub fn execute_message_ops(
                     done.push(entry.seq);
                     continue;
                 };
+                // Cross-account move: never move into a same-named folder on
+                // the source account's IMAP server. Remove from the source
+                // server only (the local copy now lives under the other account).
+                if let (Some(dst_scope), Some(acct)) = (account_scope_of(&dst_local), account_id) {
+                    if dst_scope != account_scope(acct) {
+                        let res = client
+                            .uid_store(&[uid], StoreMode::Add, Flags::DELETED)
+                            .map_err(proto_err)
+                            .and_then(|()| expunge_uids(client, caps, &[uid]));
+                        if res.is_ok() {
+                            uidmap.entries.remove(&src_entry);
+                            state.forget(src_remote, uid);
+                            done.push(entry.seq);
+                        }
+                        continue;
+                    }
+                }
                 let Some(dst_remote) = resolve_remote_folder(&dst_local, remote_list, Some(client))
                 else {
                     continue;
@@ -746,7 +810,8 @@ pub fn sync_folder(
                                 if let Some(key) =
                                     uidmap.entries.get(&format!("{}{}", prefix, uid)).cloned()
                                 {
-                                    let _ = store.set_flags(local, &key, fm.flags);
+                                    let merged = merge_syncable_flags(store, local, &key, fm.flags);
+                                    let _ = store.set_flags(local, &key, merged);
                                     let kw =
                                         pull_keywords(store, &key, synced_kw.get(&uid), &fm.keywords);
                                     synced_kw.insert(uid, kw);
@@ -815,7 +880,8 @@ pub fn sync_folder(
             if modseqs.get(&uid) != Some(&ms) {
                 synced_flags.insert(uid, syncable_flags(fm.flags).0);
                 if let Some(key) = uidmap.entries.get(&format!("{}{}", prefix, uid)).cloned() {
-                    let _ = store.set_flags(local, &key, fm.flags);
+                    let merged = merge_syncable_flags(store, local, &key, fm.flags);
+                    let _ = store.set_flags(local, &key, merged);
                     let kw = pull_keywords(store, &key, synced_kw.get(&uid), &fm.keywords);
                     synced_kw.insert(uid, kw);
                     changed += 1;

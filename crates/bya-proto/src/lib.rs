@@ -324,7 +324,7 @@ fn connect_stream_timeout(
     connect_stream_tls(cfg, kind, None, Some(timeout))
 }
 
-fn tcp_connect_timeout(host: &str, port: u16, timeout: Duration) -> io::Result<TcpStream> {
+pub(crate) fn tcp_connect_timeout(host: &str, port: u16, timeout: Duration) -> io::Result<TcpStream> {
     let addrs = (host, port).to_socket_addrs()?;
     let mut last_err = None;
     for addr in addrs {
@@ -389,7 +389,10 @@ pub fn connect_imap(cfg: &ServerConfig) -> ProtoResult<ImapClient> {
 /// connection health checks so a dead host cannot hang the UI.
 pub fn connect_imap_timeout(cfg: &ServerConfig, timeout: Duration) -> ProtoResult<ImapClient> {
     let (stream, greeting) = connect_stream_timeout(cfg, ProtoKind::Imap, timeout)?;
-    ImapClient::new_with_greeting(stream, greeting.and_then(|g| g.into_iter().next()))
+    let mut client =
+        ImapClient::new_with_greeting(stream, greeting.and_then(|g| g.into_iter().next()))?;
+    client.default_read_timeout = Some(timeout);
+    Ok(client)
 }
 
 /// Connect a POP3 client per `cfg`.
@@ -467,6 +470,11 @@ struct Chan {
     reader: std::io::BufReader<Box<dyn Io>>,
 }
 
+/// Maximum allowed IMAP response line (4 MiB) and literal (64 MiB) to
+/// prevent untrusted servers from causing OOM allocation panics.
+const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_LITERAL_BYTES: usize = 64 * 1024 * 1024;
+
 impl Chan {
     fn new(io: Box<dyn Io>) -> Chan {
         Chan {
@@ -478,7 +486,7 @@ impl Chan {
         self.reader.get_mut()
     }
 
-    fn read_line(&mut self) -> ProtoResult<String> {
+    fn read_line_bytes(&mut self) -> ProtoResult<Vec<u8>> {
         use std::io::BufRead;
         let mut out: Vec<u8> = Vec::new();
         loop {
@@ -491,12 +499,18 @@ impl Chan {
             }
             match buf.iter().position(|&b| b == b'\n') {
                 Some(nl) => {
+                    if out.len() + nl > MAX_LINE_BYTES {
+                        return Err(ProtoError::Protocol("server line too long".into()));
+                    }
                     out.extend_from_slice(&buf[..nl]);
                     self.reader.consume(nl + 1);
                     break;
                 }
                 None => {
                     let len = buf.len();
+                    if out.len() + len > MAX_LINE_BYTES {
+                        return Err(ProtoError::Protocol("server line too long".into()));
+                    }
                     out.extend_from_slice(buf);
                     self.reader.consume(len);
                 }
@@ -505,12 +519,22 @@ impl Chan {
         if out.last() == Some(&b'\r') {
             out.pop();
         }
+        Ok(out)
+    }
+
+    fn read_line(&mut self) -> ProtoResult<String> {
+        let out = self.read_line_bytes()?;
         Ok(String::from_utf8_lossy(&out).into_owned())
     }
 
     fn read_exact(&mut self, n: usize) -> ProtoResult<Vec<u8>> {
         use std::io::BufRead;
-        let mut out = Vec::with_capacity(n);
+        if n > MAX_LITERAL_BYTES {
+            return Err(ProtoError::Protocol(format!(
+                "IMAP literal too large ({n} bytes)"
+            )));
+        }
+        let mut out = Vec::with_capacity(n.min(64 * 1024));
         while out.len() < n {
             let buf = self.reader.fill_buf()?;
             if buf.is_empty() {
@@ -572,7 +596,17 @@ impl std::io::Read for LiteralReader<'_> {
 }
 
 fn quote_imap(s: &str) -> String {
-    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+    let cleaned = s.replace(['\r', '\n', '\0'], "");
+    format!("\"{}\"", cleaned.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+fn reject_ctl(label: &str, s: &str, forbid_gt: bool) -> ProtoResult<()> {
+    if s.contains(['\r', '\n', '\0']) || (forbid_gt && s.contains('>')) {
+        return Err(ProtoError::Protocol(format!(
+            "invalid control character in {label}"
+        )));
+    }
+    Ok(())
 }
 
 /// Extract all quoted strings from a line (test helper).
@@ -659,7 +693,11 @@ fn parse_list_token<'a>(input: &'a str, lit: Option<&[u8]>) -> (String, &'a str)
 
 fn parse_list_line(line: &str, literal: Option<&[u8]>) -> Option<(String, String)> {
     let body = line.trim_start().strip_prefix("* ")?;
-    if body.len() < 4 || !body[..4].eq_ignore_ascii_case("LIST") {
+    if !body
+        .as_bytes()
+        .get(..4)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"LIST"))
+    {
         return None;
     }
     let rest = body[4..].trim_start();
@@ -878,16 +916,27 @@ pub struct ImapClient {
     tag_seq: u32,
     pub greeting: String,
     pub capabilities: Vec<String>,
+    /// True after login/XOAUTH2 so pre-auth greeting capabilities are not reused.
+    authenticated: bool,
+    /// Socket read timeout to restore after [`Self::idle`] finishes.
+    default_read_timeout: Option<Duration>,
 }
 
 fn literal_len(line: &str) -> Option<usize> {
     let t = line.trim_end();
+    if !t.starts_with('*') {
+        return None;
+    }
     let open = t.rfind('{')?;
     let close = t.rfind('}')?;
     if close != t.len() - 1 || close <= open {
         return None;
     }
-    t[open + 1..close].parse().ok()
+    let digits = &t[open + 1..close];
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<usize>().ok().filter(|&n| n <= MAX_LITERAL_BYTES)
 }
 
 fn parse_internal_date(s: &str) -> Option<i64> {
@@ -943,6 +992,8 @@ impl ImapClient {
             tag_seq: 0,
             greeting,
             capabilities: Vec::new(),
+            authenticated: false,
+            default_read_timeout: None,
         };
         // Greeting may carry CAPABILITY in brackets.
         if let Some(cap) = c.greeting_capabilities() {
@@ -1001,8 +1052,12 @@ impl ImapClient {
     }
 
     pub fn capabilities(&mut self) -> ProtoResult<Vec<String>> {
-        if let Some(c) = self.greeting_capabilities() {
-            self.capabilities = c;
+        if !self.authenticated {
+            if let Some(c) = self.greeting_capabilities() {
+                self.capabilities = c;
+                return Ok(self.capabilities.clone());
+            }
+        } else if !self.capabilities.is_empty() {
             return Ok(self.capabilities.clone());
         }
         let resp = self.command("CAPABILITY")?;
@@ -1019,6 +1074,8 @@ impl ImapClient {
     }
 
     pub fn login(&mut self, user: &str, pass: &str) -> ProtoResult<()> {
+        reject_ctl("IMAP username", user, false)?;
+        reject_ctl("IMAP password", pass, false)?;
         let resp = self.command(&format!("LOGIN {} {}", quote_imap(user), quote_imap(pass)))?;
         if resp.tagged_status.as_deref() != Some("OK") {
             return Err(ProtoError::Auth(format!(
@@ -1027,15 +1084,15 @@ impl ImapClient {
                 resp.tagged_text
             )));
         }
-        for line in &resp.lines {
-            if line.contains("[CAPABILITY") {
-                if let Some(open) = line.find("[CAPABILITY") {
-                    if let Some(close) = line[open..].find(']') {
-                        self.capabilities = line[open + 11..open + close]
-                            .split_whitespace()
-                            .map(|s| s.to_string())
-                            .collect();
-                    }
+        self.authenticated = true;
+        self.capabilities.clear();
+        for line in resp.lines.iter().chain(std::iter::once(&resp.tagged_text)) {
+            if let Some(open) = line.find("[CAPABILITY") {
+                if let Some(close) = line[open..].find(']') {
+                    self.capabilities = line[open + 11..open + close]
+                        .split_whitespace()
+                        .map(|s| s.to_string())
+                        .collect();
                 }
             }
         }
@@ -1056,6 +1113,7 @@ impl ImapClient {
         self.ch
             .write_line(&format!("{} AUTHENTICATE XOAUTH2 {}", tag, b64))?;
         let mut resent = false;
+        let mut resp_had_post_auth_cap = false;
         for _ in 0..16 {
             let line = self.ch.read_line()?;
             if line.starts_with('+') {
@@ -1066,6 +1124,7 @@ impl ImapClient {
                 continue;
             }
             if line.starts_with("* CAPABILITY") {
+                resp_had_post_auth_cap = true;
                 self.capabilities = line
                     .trim_start_matches("* CAPABILITY")
                     .split_whitespace()
@@ -1077,11 +1136,24 @@ impl ImapClient {
                 continue;
             }
             if let Some(rest) = line.strip_prefix(&tag) {
-                let status = rest.split_whitespace().next().unwrap_or("");
-                if status.eq_ignore_ascii_case("OK") {
-                    return Ok(());
+                if rest.is_empty() || rest.starts_with(' ') {
+                    let status = rest.split_whitespace().next().unwrap_or("");
+                    if status.eq_ignore_ascii_case("OK") {
+                        self.authenticated = true;
+                        if let Some(open) = rest.find("[CAPABILITY") {
+                            if let Some(close) = rest[open..].find(']') {
+                                self.capabilities = rest[open + 11..open + close]
+                                    .split_whitespace()
+                                    .map(|s| s.to_string())
+                                    .collect();
+                            }
+                        } else if !resp_had_post_auth_cap {
+                            self.capabilities.clear();
+                        }
+                        return Ok(());
+                    }
+                    return Err(ProtoError::Auth(format!("XOAUTH2 rejected: {}", line)));
                 }
-                return Err(ProtoError::Auth(format!("XOAUTH2 rejected: {}", line)));
             }
             return Err(ProtoError::Protocol(format!(
                 "unexpected response to AUTHENTICATE: {}",
@@ -1172,20 +1244,20 @@ impl ImapClient {
         for line in &resp.lines {
             let l = line.trim_start_matches("* ").trim();
             if let Some(n) = l.strip_suffix("EXISTS") {
-                info.exists = n.trim().parse().unwrap_or(0);
+                if let Ok(v) = n.trim().parse::<u32>() {
+                    info.exists = v;
+                }
             }
             if let Some(n) = l.strip_suffix("RECENT") {
-                info.recent = n.trim().parse().unwrap_or(0);
+                if let Ok(v) = n.trim().parse::<u32>() {
+                    info.recent = v;
+                }
             }
-            if line.contains("UIDVALIDITY") {
-                if let Some(open) = line.find("UIDVALIDITY") {
-                    let rest = line[open..].trim_start_matches("UIDVALIDITY");
-                    let num: String = rest
-                        .chars()
-                        .skip_while(|c| !c.is_ascii_digit())
-                        .take_while(|c| c.is_ascii_digit())
-                        .collect();
-                    info.uidvalidity = num.parse().ok();
+            if let Some(open) = line.find("[UIDVALIDITY ") {
+                let rest = &line[open + "[UIDVALIDITY ".len()..];
+                let num: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+                if let Ok(v) = num.parse::<u32>() {
+                    info.uidvalidity = Some(v);
                 }
             }
             if let Some(open) = line.find("[PERMANENTFLAGS (") {
@@ -1199,15 +1271,11 @@ impl ImapClient {
                     );
                 }
             }
-            if line.contains("HIGHESTMODSEQ") {
-                if let Some(open) = line.find("HIGHESTMODSEQ") {
-                    let rest = &line[open + "HIGHESTMODSEQ".len()..];
-                    let num: String = rest
-                        .chars()
-                        .skip_while(|c| !c.is_ascii_digit())
-                        .take_while(|c| c.is_ascii_digit())
-                        .collect();
-                    info.highest_modseq = num.parse().ok();
+            if let Some(open) = line.find("[HIGHESTMODSEQ ") {
+                let rest = &line[open + "[HIGHESTMODSEQ ".len()..];
+                let num: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+                if let Ok(v) = num.parse::<u64>() {
+                    info.highest_modseq = Some(v);
                 }
             }
         }
@@ -1288,30 +1356,58 @@ impl ImapClient {
     /// (EXISTS/RECENT/VANISHED/FETCH...), then ends IDLE with DONE and
     /// returns the notification lines received (empty on timeout).
     pub fn idle(&mut self, timeout: std::time::Duration) -> ProtoResult<Vec<String>> {
+        self.idle_interruptible(timeout, None)
+    }
+
+    /// Like [`Self::idle`], optionally polling `stop` every second so
+    /// shutdown can exit IDLE immediately instead of waiting out `timeout`.
+    pub fn idle_interruptible(
+        &mut self,
+        timeout: std::time::Duration,
+        stop: Option<&std::sync::atomic::AtomicBool>,
+    ) -> ProtoResult<Vec<String>> {
+        use std::sync::atomic::Ordering;
         let tag = self.next_tag();
         self.ch.write_line(&format!("{tag} IDLE"))?;
         let cont = self.ch.read_line()?;
         if !cont.starts_with('+') {
             return Err(ProtoError::Protocol(format!("IDLE refused: {cont}")));
         }
-        self.ch.set_read_timeout(Some(timeout))?;
+        let deadline = std::time::Instant::now() + timeout;
+        let step = if stop.is_some() {
+            std::time::Duration::from_secs(1)
+        } else {
+            timeout
+        };
         let mut lines: Vec<String> = Vec::new();
         let mut result: ProtoResult<()> = Ok(());
         let mut grace_applied = false;
+        let mut tagged_line: Option<String> = None;
         loop {
+            if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+                break;
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let wait = if grace_applied {
+                std::time::Duration::from_millis(250).min(deadline.saturating_duration_since(now))
+            } else {
+                step.min(deadline.saturating_duration_since(now))
+            };
+            self.ch.set_read_timeout(Some(wait))?;
             match self.ch.read_line() {
                 Ok(line) => {
-                    if line.starts_with(&tag) {
-                        break;
+                    if let Some(rest) = line.strip_prefix(&tag) {
+                        if rest.is_empty() || rest.starts_with(' ') {
+                            tagged_line = Some(line);
+                            break;
+                        }
                     }
                     lines.push(line);
                     if !grace_applied {
-                        // First notification: drain the rest of the batch
-                        // briefly, then exit IDLE instead of waiting out
-                        // the full timeout (callers re-IDLE after syncing).
                         grace_applied = true;
-                        let grace = timeout.min(std::time::Duration::from_millis(250));
-                        let _ = self.ch.set_read_timeout(Some(grace));
                     }
                 }
                 Err(ProtoError::Io(e))
@@ -1320,7 +1416,9 @@ impl ImapClient {
                         io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
                     ) =>
                 {
-                    break
+                    if grace_applied || stop.is_none() {
+                        break;
+                    }
                 }
                 Err(e) => {
                     result = Err(e);
@@ -1328,7 +1426,21 @@ impl ImapClient {
                 }
             }
         }
-        let _ = self.ch.set_read_timeout(None);
+        let _ = self.ch.set_read_timeout(self.default_read_timeout);
+        if let Some(tl) = tagged_line {
+            let status = tl
+                .strip_prefix(&tag)
+                .unwrap_or("")
+                .trim()
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .to_ascii_uppercase();
+            if status == "OK" {
+                return Ok(lines);
+            }
+            return Err(ProtoError::Protocol(format!("IDLE failed: {tl}")));
+        }
         // Always try to end IDLE cleanly, even after a read error.
         let _ = self.ch.write_line("DONE");
         match result {
@@ -1509,22 +1621,40 @@ impl ImapClient {
                 current = Some(meta);
             }
             if let Some(n) = literal_len(&line) {
-                let meta = current.clone().unwrap_or_default();
+                let mut meta = current.take().unwrap_or_default();
                 let mut lr = LiteralReader {
                     ch: &mut self.ch,
                     remaining: n,
                 };
-                let res = on_literal(&meta, &mut lr);
-                // Drain any bytes the callback did not consume.
-                let mut sink = [0u8; 8192];
-                while lr.remaining > 0 {
-                    match std::io::Read::read(&mut lr, &mut sink) {
-                        Ok(0) => break,
-                        Ok(_) => {}
-                        Err(e) => return Err(ProtoError::Io(e)),
+                if meta.uid.is_none() {
+                    let mut buf = Vec::new();
+                    let _ = std::io::Read::read_to_end(&mut lr, &mut buf);
+                    let tail = self.ch.read_line()?;
+                    if let Some(tail_meta) = Self::parse_fetch_meta(&format!("* 0 FETCH ({tail}")) {
+                        if meta.uid.is_none() {
+                            meta.uid = tail_meta.uid;
+                        }
+                        if meta.flags.0 == 0 && tail_meta.flags.0 != 0 {
+                            meta.flags = tail_meta.flags;
+                        }
+                        if meta.keywords.is_empty() && !tail_meta.keywords.is_empty() {
+                            meta.keywords = tail_meta.keywords;
+                        }
                     }
+                    let mut cursor = std::io::Cursor::new(buf);
+                    on_literal(&meta, &mut cursor)?;
+                } else {
+                    let res = on_literal(&meta, &mut lr);
+                    let mut sink = [0u8; 8192];
+                    while lr.remaining > 0 {
+                        match std::io::Read::read(&mut lr, &mut sink) {
+                            Ok(0) => break,
+                            Ok(_) => {}
+                            Err(e) => return Err(ProtoError::Io(e)),
+                        }
+                    }
+                    res?;
                 }
-                res?;
             }
         }
     }
@@ -1600,20 +1730,24 @@ impl ImapClient {
             flag_part,
             raw.len()
         ))?;
-        let cont = self.ch.read_line()?;
-        if !cont.starts_with('+')
-            && !cont.starts_with(&tag)
-            && (cont.contains("NO") || cont.contains("BAD"))
-        {
-            return Err(ProtoError::Protocol(format!("APPEND rejected: {}", cont)));
-        }
-        if cont.starts_with(&tag) {
-            // Server answered tagged immediately (literal not expected).
-            let status = cont[tag.len()..].split_whitespace().next().unwrap_or("");
-            if status.eq_ignore_ascii_case("OK") {
-                return Ok(parse_tagged_uid_pair(&cont, "APPENDUID"));
+        loop {
+            let cont = self.ch.read_line()?;
+            if cont.starts_with('+') {
+                break;
             }
-            return Err(ProtoError::Protocol(format!("APPEND failed: {}", cont)));
+            if let Some(rest) = cont.strip_prefix(&tag) {
+                if rest.is_empty() || rest.starts_with(' ') {
+                    let status = rest.split_whitespace().next().unwrap_or("");
+                    if status.eq_ignore_ascii_case("OK") {
+                        return Ok(parse_tagged_uid_pair(&cont, "APPENDUID"));
+                    }
+                    return Err(ProtoError::Protocol(format!("APPEND failed: {}", cont)));
+                }
+            }
+            if cont.starts_with("* ") {
+                continue;
+            }
+            return Err(ProtoError::Protocol(format!("APPEND rejected: {}", cont)));
         }
         self.ch.write_all(raw)?;
         self.ch.write_all(b"\r\n")?;
@@ -1727,22 +1861,24 @@ impl Pop3Client {
     }
 
     /// Multiline response appended directly into one byte buffer
-    /// (dot-unstuffing per line) — no intermediate `Vec<String>`.
+    /// (dot-unstuffing per line) — preserves raw non-UTF-8 bytes intact.
     fn multiline_bytes(&mut self) -> ProtoResult<Vec<u8>> {
         let mut out = Vec::new();
         loop {
-            let line = self.ch.read_line()?;
-            if line == "." {
+            let line = self.ch.read_line_bytes()?;
+            if line == b"." {
                 break;
             }
-            let body = line.strip_prefix('.').unwrap_or(&line);
-            out.extend_from_slice(body.as_bytes());
+            let body = line.strip_prefix(b".").unwrap_or(&line);
+            out.extend_from_slice(body);
             out.extend_from_slice(b"\r\n");
         }
         Ok(out)
     }
 
     pub fn login(&mut self, user: &str, pass: &str) -> ProtoResult<()> {
+        reject_ctl("POP3 username", user, false)?;
+        reject_ctl("POP3 password", pass, false)?;
         self.cmd(&format!("USER {}", user)).map_err(|e| match e {
             ProtoError::Protocol(m) => ProtoError::Auth(m),
             other => other,
@@ -1857,13 +1993,21 @@ fn parse_smtp_reply_lines(lines: &[String]) -> ProtoResult<SmtpReply> {
     let first = lines
         .first()
         .ok_or_else(|| ProtoError::Protocol("empty SMTP greeting".into()))?;
-    if first.len() < 3 || !first[..3].chars().all(|c| c.is_ascii_digit()) {
+    let fb = first.as_bytes();
+    if fb.len() < 3 || !fb[..3].iter().all(u8::is_ascii_digit) {
         return Err(ProtoError::Protocol(format!("bad SMTP reply: {first:?}")));
     }
-    let code: u32 = first[..3].parse().unwrap();
+    let code: u32 = std::str::from_utf8(&fb[..3]).unwrap().parse().unwrap();
     let lines = lines
         .iter()
-        .map(|l| l[4.min(l.len())..].to_string())
+        .map(|l| {
+            let b = l.as_bytes();
+            if b.len() > 4 && l.is_char_boundary(4) {
+                l[4..].to_string()
+            } else {
+                String::new()
+            }
+        })
         .collect();
     Ok(SmtpReply { code, lines })
 }
@@ -1902,12 +2046,18 @@ impl SmtpClient {
         let mut lines = Vec::new();
         loop {
             let line = self.ch.read_line()?;
-            if line.len() < 3 || !line[..3].chars().all(|c| c.is_ascii_digit()) {
+            let lb = line.as_bytes();
+            if lb.len() < 3 || !lb[..3].iter().all(u8::is_ascii_digit) {
                 return Err(ProtoError::Protocol(format!("bad SMTP reply: {:?}", line)));
             }
-            let code: u32 = line[..3].parse().unwrap();
-            lines.push(line[4.min(line.len())..].to_string());
-            if line.len() < 4 || line.as_bytes().get(3) == Some(&b' ') {
+            let code: u32 = std::str::from_utf8(&lb[..3]).unwrap().parse().unwrap();
+            let text = if lb.len() > 4 && line.is_char_boundary(4) {
+                line[4..].to_string()
+            } else {
+                String::new()
+            };
+            lines.push(text);
+            if lb.len() < 4 || lb.get(3) == Some(&b' ') {
                 return Ok(SmtpReply { code, lines });
             }
         }
@@ -2020,26 +2170,44 @@ impl SmtpClient {
     }
 
     pub fn mail_from(&mut self, addr: &str) -> ProtoResult<()> {
+        reject_ctl("MAIL FROM address", addr, true)?;
         self.cmd(&format!("MAIL FROM:<{}>", addr))?.check(&[250])
     }
     pub fn rcpt_to(&mut self, addr: &str) -> ProtoResult<()> {
+        reject_ctl("RCPT TO address", addr, true)?;
         self.cmd(&format!("RCPT TO:<{}>", addr))?.check(&[250, 251])
     }
 
-    /// Send DATA with dot-stuffing; raw must be full RFC 5322 bytes.
+    /// Send DATA with raw byte-level dot-stuffing (preserves non-UTF-8 mail).
     pub fn data(&mut self, raw: &[u8]) -> ProtoResult<String> {
         self.cmd("DATA")?.check(&[354])?;
-        let text = String::from_utf8_lossy(raw);
-        let mut payload = String::new();
-        for line in text.lines() {
-            if line.starts_with('.') {
-                payload.push('.');
+        let mut payload = Vec::with_capacity(raw.len() + 64);
+        let mut start = 0usize;
+        while start <= raw.len() {
+            let end = raw[start..]
+                .iter()
+                .position(|&b| b == b'\n')
+                .map(|p| start + p)
+                .unwrap_or(raw.len());
+            if end == raw.len() && start == raw.len() {
+                break;
             }
-            payload.push_str(line);
-            payload.push_str("\r\n");
+            let mut line = &raw[start..end];
+            if line.last() == Some(&b'\r') {
+                line = &line[..line.len() - 1];
+            }
+            if line.starts_with(b".") {
+                payload.push(b'.');
+            }
+            payload.extend_from_slice(line);
+            payload.extend_from_slice(b"\r\n");
+            if end == raw.len() {
+                break;
+            }
+            start = end + 1;
         }
-        payload.push_str(".\r\n");
-        self.ch.write_all(payload.as_bytes())?;
+        payload.extend_from_slice(b".\r\n");
+        self.ch.write_all(&payload)?;
         let reply = self.read_reply()?;
         reply.check(&[250])?;
         Ok(reply.text())

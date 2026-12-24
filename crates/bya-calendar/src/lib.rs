@@ -305,12 +305,24 @@ impl RRule {
                 let week0 = start_day - (weekday_from_days(start_day) as i64 + 6) % 7;
                 let mut w = 0i64;
                 'outer: loop {
-                    let ws = week0 + w * self.interval * 7;
-                    if ws * 86400 + tod >= to && w > 0 {
+                    let Some(ws) = w
+                        .checked_mul(self.interval)
+                        .and_then(|x| x.checked_mul(7))
+                        .and_then(|x| week0.checked_add(x))
+                    else {
+                        break;
+                    };
+                    if ws.saturating_mul(86400).saturating_add(tod) >= to && w > 0 {
                         break;
                     }
                     for off in &offsets {
-                        let cand = (ws + off) * 86400 + tod;
+                        let Some(cand) = ws
+                            .checked_add(*off)
+                            .and_then(|d| d.checked_mul(86400))
+                            .and_then(|s| s.checked_add(tod))
+                        else {
+                            break 'outer;
+                        };
                         if cand >= start && !f(cand) {
                             break 'outer;
                         }
@@ -325,13 +337,24 @@ impl RRule {
                 let (sy, sm, _sd) = civil_from_days(start_day);
                 let mut k = 0i64;
                 'outer: loop {
-                    let idx = sy * 12 + (sm as i64 - 1) + k * self.interval;
+                    let Some(idx) = k
+                        .checked_mul(self.interval)
+                        .and_then(|x| (sy.saturating_mul(12) + (sm as i64 - 1)).checked_add(x))
+                    else {
+                        break;
+                    };
                     let (y, m) = (idx.div_euclid(12), idx.rem_euclid(12) as u32 + 1);
-                    if days_from_civil(y, m, 1) * 86400 >= to && k > 0 {
+                    if y > 9999 {
+                        break;
+                    }
+                    if days_from_civil(y, m, 1).saturating_mul(86400) >= to && k > 0 {
                         break;
                     }
                     for d in self.month_days(y, m, start_day) {
-                        let cand = d * 86400 + tod;
+                        let Some(cand) = d.checked_mul(86400).and_then(|s| s.checked_add(tod))
+                        else {
+                            break 'outer;
+                        };
                         if cand >= start && !f(cand) {
                             break 'outer;
                         }
@@ -354,13 +377,22 @@ impl RRule {
                 };
                 let mut k = 0i64;
                 'outer: loop {
-                    let y = sy + k * self.interval;
-                    if days_from_civil(y, 1, 1) * 86400 >= to && k > 0 {
+                    let Some(y) = k.checked_mul(self.interval).and_then(|x| sy.checked_add(x))
+                    else {
+                        break;
+                    };
+                    if y > 9999 {
+                        break;
+                    }
+                    if days_from_civil(y, 1, 1).saturating_mul(86400) >= to && k > 0 {
                         break;
                     }
                     for &m in &months {
                         for d in self.month_days(y, m, start_day) {
-                            let cand = d * 86400 + tod;
+                            let Some(cand) = d.checked_mul(86400).and_then(|s| s.checked_add(tod))
+                            else {
+                                break 'outer;
+                            };
                             if cand >= start && !f(cand) {
                                 break 'outer;
                             }
@@ -407,8 +439,11 @@ impl RRule {
                         let pick = if n > 0 {
                             matches.get((n - 1) as usize).copied()
                         } else if n < 0 {
+                            let k = n.unsigned_abs() as usize;
                             matches
-                                .get(matches.len().saturating_sub((-n) as usize))
+                                .len()
+                                .checked_sub(k)
+                                .and_then(|i| matches.get(i))
                                 .copied()
                         } else {
                             None
@@ -540,11 +575,12 @@ fn parse_duration(v: &str) -> Option<i64> {
         .and_then(|n| n.parse::<i64>().ok())
     {
         // `P1W` is the whole duration; mixed forms are invalid, but be lenient.
-        total += w * 7 * 86400;
+        total = total.checked_add(w.checked_mul(7 * 86400)?)?;
     } else {
         let mut dpart = date_part;
         if let Some(idx) = dpart.find('D') {
-            total += dpart[..idx].parse::<i64>().ok()? * 86400;
+            let days = dpart[..idx].parse::<i64>().ok()?.checked_mul(86400)?;
+            total = total.checked_add(days)?;
             dpart = &dpart[idx + 1..];
         }
         if !dpart.is_empty() {
@@ -557,7 +593,7 @@ fn parse_duration(v: &str) -> Option<i64> {
         for (unit, mult) in [('H', 3600i64), ('M', 60), ('S', 1)] {
             if let Some(idx) = t.find(unit) {
                 let n: i64 = t[..idx].parse().ok()?;
-                total += n * mult;
+                total = total.checked_add(n.checked_mul(mult)?)?;
                 t = &t[idx + 1..];
             }
         }
@@ -566,7 +602,7 @@ fn parse_duration(v: &str) -> Option<i64> {
         }
     }
     let _ = read_num;
-    Some(sign * total)
+    sign.checked_mul(total)
 }
 
 // ------------------------------------------------------------------- parse
@@ -766,8 +802,9 @@ fn build_ics(name: &str, events: &[CalendarEvent]) -> String {
         } else {
             ev.start
         };
+        let strip_nl = |s: &str| s.replace(['\r', '\n', '\0'], "");
         lines.push("BEGIN:VEVENT".into());
-        lines.push(format!("UID:{}", ev.uid));
+        lines.push(format!("UID:{}", strip_nl(&ev.uid)));
         lines.push(format!("DTSTAMP:{}", format_dt_value(ev.start, false)));
         if ev.all_day {
             lines.push(format!(
@@ -776,13 +813,14 @@ fn build_ics(name: &str, events: &[CalendarEvent]) -> String {
             ));
             lines.push(format!("DTEND;VALUE=DATE:{}", format_dt_value(end, true)));
         } else if let Some(tzid) = ev.tzid.as_deref().filter(|t| !t.is_empty()) {
+            let clean_tz = strip_nl(tzid);
             let wall = |ts: i64| format_dt_value(ts, false).trim_end_matches('Z').to_string();
-            let start_wall = tz::utc_to_local(tzid, ev.start).map(wall);
-            let end_wall = tz::utc_to_local(tzid, end).map(wall);
+            let start_wall = tz::utc_to_local(&clean_tz, ev.start).map(wall);
+            let end_wall = tz::utc_to_local(&clean_tz, end).map(wall);
             match (start_wall, end_wall) {
                 (Some(s), Some(e)) => {
-                    lines.push(format!("DTSTART;TZID={}:{}", tzid, s));
-                    lines.push(format!("DTEND;TZID={}:{}", tzid, e));
+                    lines.push(format!("DTSTART;TZID={}:{}", clean_tz, s));
+                    lines.push(format!("DTEND;TZID={}:{}", clean_tz, e));
                 }
                 _ => {
                     lines.push(format!("DTSTART:{}", format_dt_value(ev.start, false)));
@@ -802,7 +840,7 @@ fn build_ics(name: &str, events: &[CalendarEvent]) -> String {
         }
         if let Some(rr) = &ev.rrule {
             if !rr.trim().is_empty() {
-                lines.push(format!("RRULE:{}", rr.trim()));
+                lines.push(format!("RRULE:{}", strip_nl(rr.trim())));
             }
         }
         lines.push("END:VEVENT".into());
@@ -916,14 +954,24 @@ impl CalendarStore {
         cal
     }
 
+    fn existing_path_for(&self, id: &str) -> PathBuf {
+        let direct = self.dir.join(format!("{}.ics", id));
+        if direct.exists() && !id.contains(['/', '\\', '\0']) && id != "." && id != ".." {
+            direct
+        } else {
+            self.path_for(&slugify(id))
+        }
+    }
+
     pub fn delete(&self, id: &str) {
-        let _ = std::fs::remove_file(self.path_for(&slugify(id)));
+        let _ = std::fs::remove_file(self.existing_path_for(id));
     }
 
     pub fn save(&self, cal: &StoredCalendar) -> Result<(), String> {
         std::fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
-        std::fs::write(self.path_for(&cal.id), build_ics(&cal.name, &cal.events))
-            .map_err(|e| e.to_string())
+        let target = self.existing_path_for(&cal.id);
+        let data = build_ics(&cal.name, &cal.events);
+        bya_core::write_atomic(&target, data.as_bytes()).map_err(|e| e.to_string())
     }
 
     /// Merge events from ICS text into calendar `id` (by UID).

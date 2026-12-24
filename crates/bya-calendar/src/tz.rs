@@ -87,12 +87,16 @@ fn load_zone(iana: &str) -> Option<Arc<Zone>> {
 }
 
 fn zone(iana: &str) -> Option<Arc<Zone>> {
+    const MAX_TZ_CACHE: usize = 512;
     let mut cache = CACHE.lock().ok()?;
     match cache.get(iana) {
         Some(z) => z.clone(),
         None => {
             let z = load_zone(iana);
-            cache.insert(iana.to_string(), z.clone());
+            // Do not cache arbitrary unknown TZIDs from untrusted invites.
+            if z.is_some() && cache.len() < MAX_TZ_CACHE {
+                cache.insert(iana.to_string(), z.clone());
+            }
             z
         }
     }

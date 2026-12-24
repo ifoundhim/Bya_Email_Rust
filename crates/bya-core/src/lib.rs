@@ -724,18 +724,42 @@ pub fn keychain_set(account: &str, password: &str) -> std::io::Result<()> {
     }
     #[cfg(target_os = "macos")]
     {
-        let out = std::process::Command::new(security_bin())
-            .args([
-                "add-generic-password",
-                "-a",
-                account,
-                "-s",
-                KEYCHAIN_SERVICE,
-                "-w",
-                password,
-                "-U",
-            ])
-            .output()?;
+        use std::io::Write;
+        use std::process::Stdio;
+        if account.contains(['\r', '\n', '\0']) || password.contains(['\r', '\n', '\0']) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "keychain account or password contains control characters",
+            ));
+        }
+        let esc = |s: &str| {
+            let mut out = String::with_capacity(s.len() + 2);
+            out.push('"');
+            for ch in s.chars() {
+                if matches!(ch, '\\' | '"') {
+                    out.push('\\');
+                }
+                out.push(ch);
+            }
+            out.push('"');
+            out
+        };
+        let cmd_line = format!(
+            "add-generic-password -a {} -s {} -w {} -U\n",
+            esc(account),
+            esc(KEYCHAIN_SERVICE),
+            esc(password)
+        );
+        let mut child = std::process::Command::new(security_bin())
+            .arg("-i")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(cmd_line.as_bytes())?;
+        }
+        let out = child.wait_with_output()?;
         if out.status.success() {
             Ok(())
         } else {
@@ -977,7 +1001,6 @@ impl Profile {
         self.accounts
             .iter()
             .find(|a| a.id == id_or_email || a.email.eq_ignore_ascii_case(id_or_email))
-            .or_else(|| self.accounts.first())
     }
     /// Insert or replace the account matching `acc` by id or email
     /// (case-insensitive), returning the stored id. An existing
@@ -1003,15 +1026,52 @@ impl Profile {
     }
 }
 
-/// Write via temp file + rename so a crash cannot truncate the profile.
+/// Write via unique temp file + `sync_all` + rename so concurrent writers
+/// never collide and a crash cannot truncate the destination file.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
-    let tmp = path.with_extension("json.tmp");
-    {
-        let mut f = std::fs::File::create(&tmp)?;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("tmp");
+    let existing_perms = std::fs::metadata(path).ok().map(|m| m.permissions());
+    let pid = std::process::id();
+    let mut attempt = 0u32;
+    let (tmp, mut f) = loop {
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{file_name}.{pid}.{seq}.tmp"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(f) => break (candidate, f),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < 16 => {
+                attempt += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    };
+    let write_res = (|| {
+        if let Some(perms) = existing_perms {
+            let _ = f.set_permissions(perms);
+        }
         f.write_all(bytes)?;
+        f.sync_all()
+    })();
+    drop(f);
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
     }
-    std::fs::rename(tmp, path)
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------- search
@@ -1155,7 +1215,7 @@ impl SearchQuery {
         self.terms.iter().all(|t| match t {
             SearchTerm::Text(_) | SearchTerm::HasAttachment => true,
             SearchTerm::From(s) => contains_ci(&m.from, s),
-            SearchTerm::To(s) => contains_ci(&m.to, s),
+            SearchTerm::To(_) => true, // Cc is not stored on MessageMeta; defer to matches_message.
             SearchTerm::Subject(s) => contains_ci(&m.subject, s),
             SearchTerm::Before(ts) => m.effective_date() < *ts,
             SearchTerm::After(ts) => m.effective_date() >= *ts,
@@ -1255,7 +1315,8 @@ fn vcard_unescape(s: &str) -> String {
 }
 
 fn vcard_escape(s: &str) -> String {
-    s.replace('\\', "\\\\")
+    s.replace('\r', "")
+        .replace('\\', "\\\\")
         .replace('\n', "\\n")
         .replace(',', "\\,")
         .replace(';', "\\;")
@@ -1293,11 +1354,13 @@ impl AddressBook {
             );
         }
         let hit = self.contacts.iter_mut().find(|e| {
-            (!c.emails.is_empty()
-                && e.emails
+            if !c.emails.is_empty() {
+                e.emails
                     .iter()
-                    .any(|x| c.emails.iter().any(|y| x.eq_ignore_ascii_case(y))))
-                || e.name.eq_ignore_ascii_case(&c.name)
+                    .any(|x| c.emails.iter().any(|y| x.eq_ignore_ascii_case(y)))
+            } else {
+                !c.name.is_empty() && e.emails.is_empty() && e.name.eq_ignore_ascii_case(&c.name)
+            }
         });
         match hit {
             Some(e) => {
@@ -1305,7 +1368,7 @@ impl AddressBook {
                     e.name = c.name;
                 }
                 for em in c.emails {
-                    if !e.emails.contains(&em) {
+                    if !e.emails.iter().any(|x| x.eq_ignore_ascii_case(&em)) {
                         e.emails.push(em);
                     }
                 }
@@ -1437,10 +1500,20 @@ impl AddressBook {
     pub fn from_vcard(text: &str) -> Vec<Contact> {
         let mut out = Vec::new();
         let mut cur: Option<Contact> = None;
+        let mut unfolded: Vec<String> = Vec::new();
         for raw_line in text.lines() {
             let line = raw_line.trim_end_matches('\r');
-            // vCard line folding: continuation starts with space/tab.
-            let line = line.strip_prefix([' ', '\t']).map_or(line, |_| line);
+            // RFC 6350 line folding: continuation starts with space or tab.
+            if let Some(rest) = line.strip_prefix([' ', '\t']) {
+                if let Some(prev) = unfolded.last_mut() {
+                    prev.push_str(rest);
+                    continue;
+                }
+            }
+            unfolded.push(line.to_string());
+        }
+        for line in &unfolded {
+            let line = line.as_str();
             if line.eq_ignore_ascii_case("BEGIN:VCARD") {
                 cur = Some(Contact::default());
             } else if line.eq_ignore_ascii_case("END:VCARD") {

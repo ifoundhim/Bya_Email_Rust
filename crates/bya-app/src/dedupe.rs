@@ -236,14 +236,27 @@ pub fn dedupe_mail(
     }
 
     if !opts.dry_run && !key_remap.is_empty() {
-        // Sync UID maps must not keep pointing at a moved-away key.
+        let _jlock = store.lock_journal()?;
+        let _tlock = store.lock_tags()?;
+        // Sync UID maps must not keep pointing at a moved-away key,
+        // and must not alias two server UIDs to the same surviving key
+        // (deleting one duplicate on the server would expunge the kept copy).
         for (path, map) in &mut sync_maps {
+            let existing_keys: HashSet<String> = map.entries.values().cloned().collect();
             let mut changed = false;
-            for key in map.entries.values_mut() {
+            let mut drop_entries: Vec<String> = Vec::new();
+            for (uid_key, key) in map.entries.iter_mut() {
                 if let Some(new_key) = key_remap.get(key) {
-                    *key = new_key.clone();
+                    if existing_keys.contains(new_key) {
+                        drop_entries.push(uid_key.clone());
+                    } else {
+                        *key = new_key.clone();
+                    }
                     changed = true;
                 }
+            }
+            for k in drop_entries {
+                map.entries.remove(&k);
             }
             if changed {
                 map.save(path)?;
@@ -264,6 +277,7 @@ pub fn dedupe_mail(
             }
         }
         if journal_changed {
+            drop(_jlock);
             store.rewrite_journal(&ops)?;
         }
     }
@@ -277,10 +291,9 @@ pub fn dedupe_mail(
             entries: manifest_entries,
         };
         std::fs::create_dir_all(root)?;
-        std::fs::write(
-            &manifest_path,
-            serde_json::to_vec_pretty(&manifest).unwrap_or_default(),
-        )?;
+        let bytes = serde_json::to_vec_pretty(&manifest)
+            .map_err(|e| AppError::Msg(e.to_string()))?;
+        bya_core::write_atomic(&manifest_path, &bytes)?;
         report.backup_dir = Some(root.display().to_string());
         report.manifest = Some(manifest_path.display().to_string());
     }

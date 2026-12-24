@@ -18,13 +18,18 @@
 use crate::{AppError, AppResult};
 use bya_core::filters::FilterRule;
 use bya_core::*;
-use bya_proto::{authenticate_imap, authenticate_pop3, connect_imap, connect_pop3};
+use bya_proto::{authenticate_imap, authenticate_pop3, connect_imap_timeout, connect_pop3_timeout};
 use bya_store::{message_id_from_raw, normalize_message_id, Store, UidMap};
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
+
+/// Connect/read/write timeout for sync and IDLE control connections so a
+/// dead or stalled server cannot hang `sync_accounts` forever.
+const SYNC_IO_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// When CalDAV runs as part of a sync.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -83,6 +88,13 @@ impl std::fmt::Display for MailProtocol {
 /// renders the human status line both frontends show.
 #[derive(Clone, Debug)]
 pub enum SyncEvent {
+    /// Emitted immediately before syncing one account.
+    AccountStarted {
+        account: String,
+        /// 1-based position within the current sync run.
+        index: usize,
+        total: usize,
+    },
     Mail {
         account: String,
         protocol: MailProtocol,
@@ -112,6 +124,11 @@ pub enum SyncEvent {
 impl std::fmt::Display for SyncEvent {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            SyncEvent::AccountStarted {
+                account,
+                index,
+                total,
+            } => write!(f, "Syncing {} ({}/{})…", account, index, total),
             SyncEvent::Mail {
                 account,
                 protocol,
@@ -197,7 +214,13 @@ pub fn sync_accounts(
     let rules = bya_core::filters::load_filters(profile_dir);
     let mut totals = SyncTotals::default();
     let mut errors: Vec<(String, String)> = Vec::new();
-    for acc in accounts {
+    let total = accounts.len();
+    for (idx, acc) in accounts.iter().enumerate() {
+        on_event(&SyncEvent::AccountStarted {
+            account: acc.id.clone(),
+            index: idx + 1,
+            total,
+        });
         let _lock = match lock_account(profile_dir, &acc.id) {
             Ok(l) => l,
             Err(e) => {
@@ -290,9 +313,19 @@ pub fn sync_accounts(
     // Drop journaled message ops whose key is now known to no
     // account and no longer present locally (POP3/local-only
     // messages, ops superseded before any IMAP sync). Only prune
-    // when every account synced cleanly so a failed account never
-    // loses pending journal ops.
-    if errors.is_empty() && !store.journal_ops().is_empty() {
+    // when syncing the full profile cleanly so a subset/IDLE sync
+    // or a failed account never drops another account's pending ops.
+    let profile_account_ids: HashSet<String> = Profile::load(profile_dir)
+        .accounts
+        .into_iter()
+        .map(|a| a.id)
+        .collect();
+    let full_profile_sync = opts.mail
+        && !opts.explicit_pop3
+        && profile_account_ids
+            .iter()
+            .all(|id| accounts.iter().any(|a| &a.id == id));
+    if full_profile_sync && errors.is_empty() && !store.journal_ops().is_empty() {
         let mut known: HashSet<String> = HashSet::new();
         if let Ok(folders) = store.list_folders() {
             for f in &folders {
@@ -534,7 +567,7 @@ fn sync_imap(
     rules: &[FilterRule],
 ) -> AppResult<NewMail> {
     require_password(cfg, "IMAP", &acc.id)?;
-    let mut client = connect_imap(cfg)?;
+    let mut client = connect_imap_timeout(cfg, SYNC_IO_TIMEOUT)?;
     authenticate_imap(&mut client, cfg, profile_dir)?;
     let caps = client.capabilities().unwrap_or_default();
     let mut remote = client.list_folders_detailed()?;
@@ -599,17 +632,21 @@ fn sync_imap(
             Err(e) => return Err(e.into()),
         };
         let prefix = format!("{}#{}#", rf, info.uidvalidity.unwrap_or(0));
-        // Invalidate stale-UIDVALIDITY entries for this folder.
-        let folder_prefix = format!("{}#", rf);
-        uidmap
-            .entries
-            .retain(|k, _| !k.starts_with(&folder_prefix) || k.starts_with(&prefix));
+        // Invalidate stale-UIDVALIDITY entries for this exact folder
+        // (parse from the right so folders containing `#` never collide).
+        uidmap.entries.retain(|k, _| {
+            let Some((entry_rf, _)) = k.rsplit_once('#').and_then(|(rest, _)| rest.rsplit_once('#'))
+            else {
+                return true;
+            };
+            entry_rf != rf || k.starts_with(&prefix)
+        });
         let mut uids = client.search_uids("ALL")?;
         // Replay journaled move/delete ops sourced from this folder
         // before anything reads the folder's UIDs again (a moved-out
         // UID would otherwise look "missing" and be re-downloaded).
         if info.read_write {
-            let executed = bya_store::condstore::execute_message_ops(
+            let executed = bya_store::condstore::execute_message_ops_for(
                 store,
                 &mut client,
                 &caps,
@@ -618,6 +655,7 @@ fn sync_imap(
                 &mut uidmap,
                 &mut cond_state,
                 &mut local_locations,
+                Some(&acc.id),
             );
             if executed > 0 {
                 uids = client.search_uids("ALL")?;
@@ -779,6 +817,10 @@ fn sync_imap(
                     Ok(())
                 },
             )?;
+            // Persist progress after each batch so a timeout in a later
+            // batch never forces re-downloading messages already stored.
+            uidmap.save(&map_path)?;
+            let _ = cond_state.save(&cond_path);
         }
         // Persist progress per folder so a later failure cannot force a
         // re-download of everything already synced.
@@ -808,41 +850,64 @@ fn sync_pop3(
         .join("sync")
         .join(format!("{}-pop3.json", acc.id));
     let mut uidmap = UidMap::load(&map_path);
-    let mut client = connect_pop3(cfg)?;
+    let mut client = connect_pop3_timeout(cfg, SYNC_IO_TIMEOUT)?;
     authenticate_pop3(&mut client, cfg, profile_dir)?;
     let uidls = client.uidl()?;
     let mut counts = NewMail::default();
     let preferred_keys: HashSet<String> = uidmap.entries.values().cloned().collect();
     let mut local_index = local_message_id_index(store, &inbox, &preferred_keys);
-    for (num, uidl) in &uidls {
-        if uidmap.entries.contains_key(uidl) {
-            continue;
-        }
-        let raw = client.retr(*num)?;
-        if let Some(mid) = message_id_from_raw(&raw) {
-            if let Some((key, _flags)) = local_index.get(&mid).cloned() {
-                // Already imported/stored locally: map this UIDL to the
-                // existing message instead of adding a duplicate file.
-                uidmap.entries.insert(uidl.clone(), key);
-                if delete_from_server {
-                    let _ = client.dele(*num);
-                }
+    let mut since_save = 0usize;
+    let res: AppResult<NewMail> = (|| {
+        for (num, uidl) in &uidls {
+            if uidmap.entries.contains_key(uidl) {
                 continue;
             }
+            let raw = client.retr(*num)?;
+            if let Some(mid) = message_id_from_raw(&raw) {
+                if let Some((key, _flags)) = local_index.get(&mid).cloned() {
+                    // Already imported/stored locally: map this UIDL to the
+                    // existing message instead of adding a duplicate file.
+                    uidmap.entries.insert(uidl.clone(), key);
+                    since_save += 1;
+                    if since_save >= 25 {
+                        uidmap.save(&map_path)?;
+                        since_save = 0;
+                    }
+                    if delete_from_server && !mid.is_empty() {
+                        let _ = client.dele(*num);
+                    }
+                    continue;
+                }
+            }
+            let key = store.add_message(&inbox, &raw, Flags::default())?;
+            if let Some(mid) = message_id_from_raw(&raw) {
+                local_index.insert(mid, (key.clone(), Flags::default()));
+            }
+            process_new_message(
+                store,
+                &acc.id,
+                junk,
+                rules,
+                &inbox,
+                &key,
+                Flags::default(),
+                &mut counts,
+            );
+            uidmap.entries.insert(uidl.clone(), key);
+            since_save += 1;
+            if since_save >= 25 {
+                uidmap.save(&map_path)?;
+                since_save = 0;
+            }
+            if delete_from_server {
+                let _ = client.dele(*num);
+            }
         }
-        let key = store.add_message(&inbox, &raw, Flags::default())?;
-        if let Some(mid) = message_id_from_raw(&raw) {
-            local_index.insert(mid, (key.clone(), Flags::default()));
-        }
-        process_new_message(store, &acc.id, junk, rules, &inbox, &key, Flags::default(), &mut counts);
-        uidmap.entries.insert(uidl.clone(), key);
-        if delete_from_server {
-            let _ = client.dele(*num);
-        }
-    }
-    uidmap.save(&map_path)?;
+        Ok(counts)
+    })();
+    let _ = uidmap.save(&map_path);
     let _ = client.quit();
-    Ok(counts)
+    res
 }
 
 /// Background IMAP IDLE watcher (INBOX only): spawns one lightweight
@@ -889,7 +954,7 @@ pub fn watch_imap(
                     }
                     continue;
                 }
-                let Ok(mut client) = connect_imap(cfg) else {
+                let Ok(mut client) = connect_imap_timeout(cfg, SYNC_IO_TIMEOUT) else {
                     if sleep_interruptible(std::time::Duration::from_secs(60), &stop) {
                         return;
                     }
@@ -915,20 +980,31 @@ pub fn watch_imap(
                     }
                     continue;
                 }
-                match client.idle(std::time::Duration::from_secs(25 * 60)) {
-                    Ok(lines) if !lines.is_empty() => {
+                // Keep the authenticated INBOX session alive across
+                // server keepalives (`* OK Still here`) instead of
+                // reconnecting and re-authenticating every cycle.
+                loop {
+                    if stop.load(Ordering::Relaxed) {
                         let _ = client.logout();
-                        if stop.load(Ordering::Relaxed) || tx.send(acc.id.clone()).is_err() {
-                            return;
+                        return;
+                    }
+                    match client.idle_interruptible(Duration::from_secs(25 * 60), Some(&stop)) {
+                        Ok(lines) if lines.iter().any(|l| is_idle_mailbox_update(l)) => {
+                            let _ = client.logout();
+                            if stop.load(Ordering::Relaxed) || tx.send(acc.id.clone()).is_err() {
+                                return;
+                            }
+                            break;
                         }
-                    }
-                    Ok(_) => {
-                        let _ = client.logout();
-                    }
-                    Err(_) => {
-                        let _ = client.logout();
-                        if sleep_interruptible(std::time::Duration::from_secs(30), &stop) {
-                            return;
+                        Ok(_) => {
+                            // Keepalive or renewal timeout: stay connected and re-IDLE.
+                        }
+                        Err(_) => {
+                            let _ = client.logout();
+                            if sleep_interruptible(std::time::Duration::from_secs(30), &stop) {
+                                return;
+                            }
+                            break;
                         }
                     }
                 }
@@ -939,6 +1015,30 @@ pub fn watch_imap(
     for h in handles {
         let _ = h.join();
     }
+}
+
+/// True for untagged IMAP IDLE lines that indicate a mailbox change
+/// worth syncing (ignores keepalives like `* OK Still here`).
+fn is_idle_mailbox_update(line: &str) -> bool {
+    let mut parts = line.trim().split_whitespace();
+    if parts.next() != Some("*") {
+        return false;
+    }
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    if first.eq_ignore_ascii_case("VANISHED") {
+        return true;
+    }
+    if first.bytes().all(|b| b.is_ascii_digit()) {
+        if let Some(kind) = parts.next() {
+            return kind.eq_ignore_ascii_case("EXISTS")
+                || kind.eq_ignore_ascii_case("RECENT")
+                || kind.eq_ignore_ascii_case("EXPUNGE")
+                || kind.eq_ignore_ascii_case("FETCH");
+        }
+    }
+    false
 }
 
 fn sleep_interruptible(dur: std::time::Duration, stop: &AtomicBool) -> bool {
@@ -1043,6 +1143,12 @@ mod tests {
 
     #[test]
     fn event_lines_match_cli_output() {
+        let e = SyncEvent::AccountStarted {
+            account: "a".into(),
+            index: 2,
+            total: 5,
+        };
+        assert_eq!(e.to_string(), "Syncing a (2/5)…");
         let e = SyncEvent::Mail {
             account: "a".into(),
             protocol: MailProtocol::Imap,
@@ -1105,6 +1211,20 @@ mod tests {
         assert!(idx2.contains_key("same@x"));
         assert_ne!(imported, synced);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn idle_filter_ignores_keepalives() {
+        assert!(is_idle_mailbox_update("* 42 EXISTS"));
+        assert!(is_idle_mailbox_update("* 1 recent"));
+        assert!(is_idle_mailbox_update("* 3 EXPUNGE"));
+        assert!(is_idle_mailbox_update("* 7 FETCH (FLAGS (\\Seen))"));
+        assert!(is_idle_mailbox_update("* VANISHED (EARLIER) 1:5"));
+        assert!(!is_idle_mailbox_update("* OK Still here"));
+        assert!(!is_idle_mailbox_update("* OK [HIGHESTMODSEQ 99]"));
+        assert!(!is_idle_mailbox_update("* BYE Logging out"));
+        assert!(!is_idle_mailbox_update("* NO temporary"));
+        assert!(!is_idle_mailbox_update("a1 OK IDLE terminated"));
     }
 
     #[test]

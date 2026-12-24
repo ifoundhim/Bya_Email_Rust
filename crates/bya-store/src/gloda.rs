@@ -49,7 +49,8 @@ impl Gloda {
         }
         let conn = Connection::open(db_path)?;
         conn.execute_batch(
-            "PRAGMA journal_mode=WAL;
+            "PRAGMA busy_timeout=5000;
+             PRAGMA journal_mode=WAL;
              PRAGMA synchronous=NORMAL;
              CREATE TABLE IF NOT EXISTS msgtext(
                id INTEGER PRIMARY KEY, folder TEXT NOT NULL, key TEXT NOT NULL,
@@ -231,9 +232,34 @@ impl Gloda {
         Ok(())
     }
 
+    /// Remove all indexed rows belonging to a deleted folder.
+    pub fn delete_folder(&self, folder: &str) -> StoreResult<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        {
+            let mut st = tx.prepare("SELECT id, subject, sender, body FROM msgtext WHERE folder=?1")?;
+            let rows: Vec<(i64, String, String, String)> = st
+                .query_map(params![folder], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })?
+                .filter_map(|r| r.ok())
+                .collect();
+            for (id, subject, sender, body) in rows {
+                let _ = tx.execute(
+                    "INSERT INTO gloda(gloda, rowid, subject, sender, body) VALUES('delete', ?1, ?2, ?3, ?4)",
+                    params![id, subject, sender, body],
+                );
+                let _ = tx.execute("DELETE FROM msgmeta WHERE id=?1", params![id]);
+                let _ = tx.execute("DELETE FROM msgtext WHERE id=?1", params![id]);
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Candidate (folder, key) pairs from the FTS index for the text-ish
-    /// terms of `q`, or `None` when the query has no indexable term
-    /// (caller falls back to a plain scan).
+    /// terms of `q`, or `None` when the query has no indexable term or
+    /// when prefix-only FTS5 returns zero hits (so substring queries fall
+    /// back cleanly to a plain scan).
     pub fn candidates(
         &self,
         q: &SearchQuery,
@@ -273,7 +299,11 @@ impl Gloda {
         for row in rows {
             out.push(row.ok()?);
         }
-        Some(out)
+        if out.is_empty() {
+            None
+        } else {
+            Some(out)
+        }
     }
 }
 

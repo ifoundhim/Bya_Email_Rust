@@ -172,26 +172,34 @@ fn words_into(text: &str, prefix: &str, set: &mut HashSet<String>) {
 
 fn url_hosts(text: &str) -> Vec<String> {
     let mut out = Vec::new();
-    for tok in text.split_whitespace() {
-        let tok = tok.trim_matches(|c| {
-            matches!(
-                c,
-                '"' | '\'' | '<' | '>' | '(' | ')' | '[' | ']' | ',' | ';'
-            )
-        });
-        let lower = tok.to_ascii_lowercase();
-        let Some(rest) = lower
-            .strip_prefix("http://")
-            .or_else(|| lower.strip_prefix("https://"))
-        else {
-            continue;
+    let lower = text.to_ascii_lowercase();
+    let mut pos = 0usize;
+    while pos < lower.len() {
+        let next_http = lower[pos..].find("http://").map(|i| (pos + i, 7));
+        let next_https = lower[pos..].find("https://").map(|i| (pos + i, 8));
+        let Some((idx, scheme_len)) = (match (next_http, next_https) {
+            (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }) else {
+            break;
         };
-        let host = rest.split('/').next().unwrap_or("");
+        let rest = &lower[idx + scheme_len..];
+        let end = rest
+            .find(|c: char| {
+                c.is_whitespace()
+                    || matches!(c, '"' | '\'' | '<' | '>' | '(' | ')' | '[' | ']' | ',' | ';')
+            })
+            .unwrap_or(rest.len());
+        let url_tail = &rest[..end];
+        let host = url_tail.split(['/', '?', '#']).next().unwrap_or("");
         let host = host.split(':').next().unwrap_or("");
         let host = host.trim_end_matches(['.', '?', '!', ')', ']']);
-        if host.contains('.') {
+        if host.contains('.') && !host.is_empty() {
             out.push(host.to_string());
         }
+        pos = idx + scheme_len + end;
     }
     out
 }

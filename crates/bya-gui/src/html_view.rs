@@ -102,13 +102,17 @@ pub fn display_html(html: &str, inline: &InlineImages) -> String {
             } if name == "img" => {
                 out.push_str(&image_replacement(attrs, inline));
             }
-            // Forms, embeds and frames are inert or unsafe in a reader.
+            // Forms, embeds, scripts, styles, and frames are inert or unsafe in a reader.
             Token::Tag { name, .. }
                 if matches!(
                     name.as_str(),
                     "iframe"
                         | "frame"
                         | "embed"
+                        | "object"
+                        | "script"
+                        | "style"
+                        | "svg"
                         | "input"
                         | "button"
                         | "select"
@@ -125,7 +129,13 @@ pub fn display_html(html: &str, inline: &InlineImages) -> String {
                 }
                 _ => {} // tbody/thead/tfoot/colgroup/col
             },
-            Token::Tag { raw, .. } => out.push_str(raw),
+            Token::Tag {
+                name,
+                closing,
+                self_closing,
+                attrs,
+                ..
+            } => out.push_str(&sanitize_tag(name, *closing, *self_closing, attrs)),
             Token::Other(_) => {}
         }
         if let Token::Tag {
@@ -311,14 +321,151 @@ fn layout_tables(tokens: &[Token<'_>]) -> Vec<bool> {
 /// Most remote images fetched for one message.
 pub const MAX_REMOTE_IMAGES: usize = 100;
 
-/// Pixel size from a `width`/`height` attribute (`"600"`, `"600px"`).
-fn dim(attrs: &str, name: &str) -> Option<f32> {
-    attr(attrs, name).and_then(|v| v.trim().trim_end_matches("px").parse::<f32>().ok())
+/// Pixel size from a `width`/`height` attribute (`"600"`, `"600px"`, `"1 PX"`).
+fn parse_px(raw: &str) -> Option<f32> {
+    let v = raw.trim().to_ascii_lowercase();
+    let v = v.strip_suffix("px").unwrap_or(&v).trim();
+    let f = v.parse::<f32>().ok()?;
+    f.is_finite().then_some(f)
 }
 
-/// Tracking pixels and spacers (≤ 2 px in either dimension).
+fn dim(attrs: &str, name: &str) -> Option<f32> {
+    attr(attrs, name).and_then(|v| parse_px(&v))
+}
+
+/// Parse a CSS property value from an inline `style="..."` attribute.
+fn style_prop(attrs: &str, prop: &str) -> Option<String> {
+    let style = attr(attrs, "style")?;
+    for decl in style.split(';') {
+        if let Some((k, v)) = decl.split_once(':') {
+            if k.trim().eq_ignore_ascii_case(prop) {
+                return Some(v.trim().to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Tracking pixels and spacers (≤ 2 px in either dimension, or invisible CSS).
 fn is_tracking_pixel(attrs: &str) -> bool {
-    dim(attrs, "width").is_some_and(|w| w <= 2.0) || dim(attrs, "height").is_some_and(|h| h <= 2.0)
+    if dim(attrs, "width").is_some_and(|w| w <= 2.0)
+        || dim(attrs, "height").is_some_and(|h| h <= 2.0)
+    {
+        return true;
+    }
+    for prop in ["width", "height", "max-width", "max-height"] {
+        if style_prop(attrs, prop)
+            .and_then(|v| parse_px(&v))
+            .is_some_and(|px| px <= 2.0)
+        {
+            return true;
+        }
+    }
+    if style_prop(attrs, "opacity")
+        .and_then(|v| v.parse::<f32>().ok())
+        .is_some_and(|o| o.is_finite() && o <= 0.0)
+    {
+        return true;
+    }
+    if style_prop(attrs, "display").is_some_and(|v| v.eq_ignore_ascii_case("none"))
+        || style_prop(attrs, "visibility").is_some_and(|v| v.eq_ignore_ascii_case("hidden"))
+    {
+        return true;
+    }
+    false
+}
+
+/// Emit a sanitized HTML tag using an explicit allowlist of safe elements
+/// and attributes (stripping all `on*` handlers and unsafe URL schemes).
+fn sanitize_tag(name: &str, closing: bool, self_closing: bool, attrs: &str) -> String {
+    let allowed = matches!(
+        name,
+        "a" | "b"
+            | "blockquote"
+            | "br"
+            | "caption"
+            | "center"
+            | "code"
+            | "col"
+            | "colgroup"
+            | "dd"
+            | "del"
+            | "div"
+            | "dl"
+            | "dt"
+            | "em"
+            | "font"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "hr"
+            | "i"
+            | "ins"
+            | "li"
+            | "mark"
+            | "ol"
+            | "p"
+            | "pre"
+            | "q"
+            | "s"
+            | "small"
+            | "span"
+            | "strong"
+            | "sub"
+            | "sup"
+            | "table"
+            | "tbody"
+            | "td"
+            | "tfoot"
+            | "th"
+            | "thead"
+            | "tr"
+            | "u"
+            | "ul"
+    );
+    if !allowed {
+        return String::new();
+    }
+    if closing {
+        return format!("</{name}>");
+    }
+    let mut out = format!("<{name}");
+    if name == "a" {
+        if let Some(href) = attr(attrs, "href") {
+            let h = href.trim();
+            let lower = h.to_ascii_lowercase();
+            if lower.starts_with("https://")
+                || lower.starts_with("http://")
+                || lower.starts_with("mailto:")
+            {
+                out.push_str(&format!(" href=\"{}\"", escape(h)));
+            }
+        }
+    }
+    if matches!(name, "td" | "th") {
+        for a in ["colspan", "rowspan"] {
+            if let Some(v) = attr(attrs, a) {
+                if let Ok(n) = v.trim().parse::<u32>() {
+                    out.push_str(&format!(" {a}=\"{n}\""));
+                }
+            }
+        }
+    }
+    if let Some(align) = attr(attrs, "align") {
+        let a = align.trim().to_ascii_lowercase();
+        if matches!(a.as_str(), "left" | "center" | "right" | "justify") {
+            out.push_str(&format!(" align=\"{a}\""));
+        }
+    }
+    if self_closing && bya_mime::html::is_void(name) {
+        out.push_str(" />");
+    } else {
+        out.push('>');
+    }
+    out
 }
 
 /// Absolute http(s) URL for a remote `src` (protocol-relative → https).
@@ -377,14 +524,17 @@ fn image_replacement(attrs: &str, images: &InlineImages) -> String {
         .collect::<String>();
     let alt_attr = format!(" alt=\"{}\"", escape(&alt));
     let as_data_url = |ctype: &str, data: &[u8]| {
-        let ctype = if ctype.starts_with("image/") {
-            ctype
-        } else {
-            "image/png"
+        let safe_ctype = match ctype.trim().to_ascii_lowercase().as_str() {
+            "image/png" => "image/png",
+            "image/jpeg" | "image/jpg" => "image/jpeg",
+            "image/gif" => "image/gif",
+            "image/webp" => "image/webp",
+            "image/bmp" => "image/bmp",
+            _ => "image/png",
         };
         format!(
             "<img src=\"data:{};base64,{}\"{}{}>",
-            ctype,
+            safe_ctype,
             bya_mime::b64_encode(data).replace(['\r', '\n'], ""),
             alt_attr,
             size_attrs
@@ -412,11 +562,12 @@ fn image_replacement(attrs: &str, images: &InlineImages) -> String {
     }
 }
 
-/// Convert a plain-text body to HTML for the rich view.
+/// Convert a plain-text body to HTML for the rich view (iterative with
+/// bounded quote nesting so deeply quoted messages cannot overflow the stack).
 pub fn text_to_html(text: &str) -> String {
+    const MAX_QUOTE_DEPTH: usize = 24;
     let mut out = String::with_capacity(text.len() + text.len() / 4);
-    let lines: Vec<&str> = text.lines().collect();
-    let mut i = 0;
+    let mut depth = 0usize;
     let mut para: Vec<String> = Vec::new();
     let flush = |para: &mut Vec<String>, out: &mut String| {
         if !para.is_empty() {
@@ -426,31 +577,40 @@ pub fn text_to_html(text: &str) -> String {
             para.clear();
         }
     };
-    while i < lines.len() {
-        let line = lines[i];
-        if line.trim_start().starts_with('>') {
-            flush(&mut para, &mut out);
-            // A run of quoted lines → one blockquote, one level stripped.
-            let mut inner = String::new();
-            while i < lines.len() && lines[i].trim_start().starts_with('>') {
-                let l = lines[i].trim_start().strip_prefix('>').unwrap_or("");
-                inner.push_str(l.strip_prefix(' ').unwrap_or(l));
-                inner.push('\n');
-                i += 1;
-            }
-            out.push_str("<blockquote>");
-            out.push_str(&text_to_html(&inner));
-            out.push_str("</blockquote>");
-            continue;
+    let set_depth = |target: usize, depth: &mut usize, para: &mut Vec<String>, out: &mut String| {
+        let target = target.min(MAX_QUOTE_DEPTH);
+        if target == *depth {
+            return;
         }
-        if line.trim().is_empty() {
+        flush(para, out);
+        while *depth < target {
+            out.push_str("<blockquote>");
+            *depth += 1;
+        }
+        while *depth > target {
+            out.push_str("</blockquote>");
+            *depth -= 1;
+        }
+    };
+    for raw_line in text.lines() {
+        let mut rest = raw_line;
+        let mut q = 0usize;
+        while let Some(after) = rest.trim_start().strip_prefix('>') {
+            q += 1;
+            rest = after.strip_prefix(' ').unwrap_or(after);
+            if q >= MAX_QUOTE_DEPTH {
+                break;
+            }
+        }
+        set_depth(q, &mut depth, &mut para, &mut out);
+        if rest.trim().is_empty() {
             flush(&mut para, &mut out);
         } else {
-            para.push(line_to_html(line));
+            para.push(line_to_html(rest));
         }
-        i += 1;
     }
     flush(&mut para, &mut out);
+    set_depth(0, &mut depth, &mut para, &mut out);
     out
 }
 

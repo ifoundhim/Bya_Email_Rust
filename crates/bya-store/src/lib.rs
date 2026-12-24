@@ -84,9 +84,20 @@ fn raw_dedupe_key(raw: &[u8]) -> String {
 fn unique_name() -> String {
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
     let ts = bya_mime::now_unix();
+    let ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
     let host = std::env::var("HOSTNAME").unwrap_or_else(|_| "bya".into());
-    let host = host.split('.').next().unwrap_or("bya").to_string();
-    format!("{}.{}_q{}.{}", ts, std::process::id(), n, host)
+    let host: String = host
+        .split('.')
+        .next()
+        .unwrap_or("bya")
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    let host = if host.is_empty() { "bya" } else { &host };
+    format!("{}.{}_{}_{}.{}", ts, ns, std::process::id(), n, host)
 }
 
 /// Cheap folder change detector: mtime (sec+nanos) and entry count of
@@ -239,11 +250,23 @@ impl Store {
         self.tag_map().get(key).cloned().unwrap_or_default()
     }
 
-    /// Read-modify-write of the sidecar under the cache lock, always
-    /// starting from the file on disk so concurrent writers lose as
-    /// little as possible. `f` returns false to skip the write.
+    fn lock_sidecar(&self, name: &str) -> StoreResult<std::fs::File> {
+        std::fs::create_dir_all(&self.root)?;
+        let f = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(self.root.join(name))?;
+        f.lock()?;
+        Ok(f)
+    }
+
+    /// Read-modify-write of the sidecar under both the in-process cache lock
+    /// and a cross-process OS file lock, always starting from disk so
+    /// concurrent CLI/GUI/sync writers never lose updates.
     fn update_tag_map(&self, f: impl FnOnce(&mut TagMap) -> bool) -> StoreResult<()> {
         let mut c = self.tags.lock().unwrap_or_else(|p| p.into_inner());
+        let _file_lock = self.lock_sidecar("message-tags.lock")?;
         let path = self.tags_path();
         let mut map = Self::read_tag_file(&path);
         if !f(&mut map) {
@@ -442,6 +465,9 @@ impl Store {
             return Err(StoreError::NotFound(format!("folder {}", name)));
         }
         std::fs::remove_dir_all(dir)?;
+        if let Ok(g) = gloda::Gloda::open(&gloda::gloda_db_path(&self.root)) {
+            let _ = g.delete_folder(name);
+        }
         self.record_op(OutboundOp::FolderDelete {
             name: name.to_string(),
         });
@@ -661,7 +687,7 @@ impl Store {
         }
         let key = unique_name();
         let tmp_path = dir.join("tmp").join(&key);
-        {
+        let write_res = (|| -> StoreResult<()> {
             let mut f = std::fs::File::create(&tmp_path)?;
             let mut buf = [0u8; 32 * 1024];
             loop {
@@ -671,6 +697,12 @@ impl Store {
                 }
                 f.write_all(&buf[..n])?;
             }
+            f.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e);
         }
         let dest = if flags.contains(Flags::SEEN) || flags.0 != 0 {
             dir.join("cur")
@@ -678,7 +710,10 @@ impl Store {
         } else {
             dir.join("new").join(&key)
         };
-        std::fs::rename(&tmp_path, &dest)?;
+        if let Err(e) = std::fs::rename(&tmp_path, &dest) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e.into());
+        }
         Ok(key)
     }
 
@@ -744,6 +779,8 @@ impl Store {
             let head = &buf[..end];
             let terminated = head.ends_with(b"\n\n")
                 || head.ends_with(b"\r\n\r\n")
+                || head.ends_with(b"\r\n\n")
+                || head.ends_with(b"\n\r\n")
                 || head == b"\n"
                 || head == b"\r\n";
             if terminated || buf.len() >= 1024 * 1024 {
@@ -1421,7 +1458,12 @@ fn split_mbox_ranges(data: &[u8]) -> Vec<std::ops::Range<usize>> {
             content_end -= 1;
         }
         let line = &data[line_start..content_end];
-        let plausible = line.len() > 5 && line[5..].contains(&b' ');
+        let prev_blank = at_start
+            || (line_start >= 2 && &data[line_start - 2..line_start] == b"\n\n")
+            || (line_start >= 4 && &data[line_start - 4..line_start] == b"\r\n\r\n")
+            || (line_start >= 3 && &data[line_start - 3..line_start] == b"\r\n\n")
+            || (line_start >= 3 && &data[line_start - 3..line_start] == b"\n\r\n");
+        let plausible = prev_blank && line.len() > 5 && line[5..].contains(&b' ');
         let is_sep = line.starts_with(b"From ") && (at_start || plausible);
         let next_pos = if nl < data.len() { nl + 1 } else { nl };
         if is_sep && (at_start || cur_start.is_some()) {
@@ -1524,7 +1566,9 @@ impl Store {
         let mut buf: Vec<u8> = Vec::new();
         let mut line: Vec<u8> = Vec::new();
         let mut at_start = true;
+        let mut prev_blank = true;
         let mut in_msg = false;
+        const MAX_MBOX_MSG_BYTES: usize = 128 * 1024 * 1024;
         let mut flush = |buf: &mut Vec<u8>, n: &mut usize| -> StoreResult<()> {
             if !buf.iter().all(|b| b.is_ascii_whitespace()) {
                 let raw = unescape_mbox_from(buf);
@@ -1550,7 +1594,7 @@ impl Store {
                 content_end -= 1;
             }
             let l = &line[..content_end];
-            let plausible = l.len() > 5 && l[5..].contains(&b' ');
+            let plausible = prev_blank && l.len() > 5 && l[5..].contains(&b' ');
             let is_sep = l.starts_with(b"From ") && (at_start || plausible);
             if is_sep && (at_start || in_msg) {
                 if in_msg {
@@ -1558,8 +1602,12 @@ impl Store {
                 }
                 in_msg = true;
             } else if in_msg {
+                if buf.len() + line.len() > MAX_MBOX_MSG_BYTES {
+                    return Err(StoreError::Invalid("mbox message exceeds 128 MiB cap".into()));
+                }
                 buf.extend_from_slice(&line);
             }
+            prev_blank = l.is_empty();
             at_start = false;
         }
         if in_msg {
@@ -1570,7 +1618,7 @@ impl Store {
 
     /// Stream an mbox export to `w` (oldest first). Path lookup is one
     /// folder scan, not one per message.
-    fn export_mbox_to<W: Write>(&self, folder: &str, w: &mut W) -> StoreResult<()> {
+    pub fn export_mbox_to<W: Write>(&self, folder: &str, w: &mut W) -> StoreResult<()> {
         let metas = self.list_messages(folder)?;
         let mut by_key: HashMap<String, PathBuf> = HashMap::new();
         for p in self.scan_folder(folder)? {
@@ -1658,7 +1706,7 @@ fn sanitize_folder_name(name: &str) -> StoreResult<String> {
         return Err(bad(name));
     }
     for seg in n.split('/') {
-        if seg.is_empty() || seg == "." || seg == ".." {
+        if seg.is_empty() || seg == "." || seg == ".." || seg.contains('.') {
             return Err(bad(name));
         }
     }
@@ -1739,8 +1787,39 @@ impl Store {
         }
     }
 
+    /// Expose the cross-process journal lock so multi-step tools (like
+    /// `dedupe_mail`) can serialize updates against GUI/sync writers.
+    pub fn lock_journal(&self) -> StoreResult<std::fs::File> {
+        self.lock_sidecar("outbound-journal.lock")
+    }
+
+    /// Expose the cross-process tag-map lock for multi-step tools.
+    pub fn lock_tags(&self) -> StoreResult<std::fs::File> {
+        self.lock_sidecar("message-tags.lock")
+    }
+
+    fn journal_seq_path(&self) -> PathBuf {
+        self.root.join("outbound-journal.seq")
+    }
+
+    fn next_journal_seq(&self, existing: &[JournalEntry]) -> u64 {
+        let floor = existing.iter().map(|e| e.seq).max().unwrap_or(0);
+        let stored = std::fs::read_to_string(self.journal_seq_path())
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        let next = floor.max(stored) + 1;
+        let _ = write_atomic(&self.journal_seq_path(), next.to_string().as_bytes());
+        next
+    }
+
     /// Replace the journal with `ops` (file removed when empty).
     pub fn rewrite_journal(&self, ops: &[JournalEntry]) -> StoreResult<()> {
+        let _lock = self.lock_sidecar("outbound-journal.lock")?;
+        self.rewrite_journal_unlocked(ops)
+    }
+
+    fn rewrite_journal_unlocked(&self, ops: &[JournalEntry]) -> StoreResult<()> {
         let path = self.journal_path();
         if ops.is_empty() {
             let _ = std::fs::remove_file(&path);
@@ -1750,25 +1829,29 @@ impl Store {
         Ok(())
     }
 
-    /// Drop journal entries by seq (reloads first, so entries
-    /// appended concurrently are preserved).
+    /// Drop journal entries by seq (locked read-modify-write so entries
+    /// appended concurrently by another process are never lost).
     pub fn drop_journal_seqs(&self, seqs: &[u64]) {
         if seqs.is_empty() {
             return;
         }
+        let Ok(_lock) = self.lock_sidecar("outbound-journal.lock") else {
+            return;
+        };
         let ops: Vec<JournalEntry> = self
             .journal_ops()
             .into_iter()
             .filter(|e| !seqs.contains(&e.seq))
             .collect();
-        let _ = self.rewrite_journal(&ops);
+        let _ = self.rewrite_journal_unlocked(&ops);
     }
 
     fn append_journal(&self, op: OutboundOp) -> StoreResult<u64> {
+        let _lock = self.lock_sidecar("outbound-journal.lock")?;
         let mut ops = self.journal_ops();
-        let seq = ops.iter().map(|e| e.seq).max().unwrap_or(0) + 1;
+        let seq = self.next_journal_seq(&ops);
         ops.push(JournalEntry { seq, op });
-        self.rewrite_journal(&ops)?;
+        self.rewrite_journal_unlocked(&ops)?;
         Ok(seq)
     }
 

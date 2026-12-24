@@ -156,11 +156,21 @@ impl ComposeState {
             html_body: None,
             attachments,
             date: Some(ts),
-            message_id: Some(bya_mime::make_message_id(
-                ts,
-                (ts as u64).wrapping_mul(0x9E3779B97F4A7C15),
-                &account.email,
-            )),
+            message_id: Some({
+                use std::sync::atomic::{AtomicU64, Ordering};
+                static MSG_ID_SEQ: AtomicU64 = AtomicU64::new(0);
+                let ns = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos() as u64)
+                    .unwrap_or(0);
+                let seq = MSG_ID_SEQ.fetch_add(1, Ordering::Relaxed);
+                let nonce = (ts as u64)
+                    .wrapping_mul(0x9E3779B97F4A7C15)
+                    ^ ns
+                    ^ seq.rotate_left(17)
+                    ^ (std::process::id() as u64).rotate_left(33);
+                bya_mime::make_message_id(ts, nonce, &account.email)
+            }),
             in_reply_to: self.in_reply_to.clone(),
             references: self.references.clone(),
             signature: account.signature.clone(),

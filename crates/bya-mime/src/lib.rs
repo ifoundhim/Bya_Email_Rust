@@ -390,8 +390,16 @@ fn parse_date(s: &str) -> Option<i64> {
         // Weekday tokens are ignored.
     }
     let (day, month, year) = (day?, month?, year?);
+    if !(1..=9999).contains(&year) || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
     let (h, mi, sec) = time.unwrap_or((0, 0, 0));
-    Some(days_from_civil(year, month, day) * 86400 + h * 3600 + mi * 60 + sec - offset)
+    days_from_civil(year, month, day)
+        .checked_mul(86400)?
+        .checked_add(h.checked_mul(3600)?)?
+        .checked_add(mi.checked_mul(60)?)?
+        .checked_add(sec)?
+        .checked_sub(offset)
 }
 
 /// Format unix seconds as RFC 5322 date in UTC (`+0000`).
@@ -533,20 +541,28 @@ pub fn parse_address_list(s: &str) -> Vec<MailAddress> {
     out
 }
 
+/// Strip CR/LF/NUL control characters to prevent RFC 5322 header injection.
+fn strip_header_ctl(s: &str) -> String {
+    s.chars()
+        .filter(|c| !matches!(c, '\r' | '\n' | '\0'))
+        .collect()
+}
+
 /// Render one mailbox for a header (encoded-word display name).
 fn format_mailbox_header(a: &MailAddress) -> String {
+    let email = strip_header_ctl(&a.email);
     match &a.name {
         Some(n) if !n.is_empty() => {
             if needs_encoding(n) {
-                format!("{} <{}>", encode_header_value(n), a.email)
+                format!("{} <{}>", encode_header_value(n), email)
             } else if n.chars().any(|c| ",;\"<>@()[]{}\\".contains(c)) {
                 format!(
                     "\"{}\" <{}>",
                     n.replace('\\', "\\\\").replace('"', "\\\""),
-                    a.email
+                    email
                 )
             } else {
-                format!("{} <{}>", n, a.email)
+                format!("{} <{}>", strip_header_ctl(n), email)
             }
         }
         _ => a.email.clone(),
@@ -1066,17 +1082,46 @@ pub fn parse_message_meta(raw: &[u8]) -> Message {
 }
 
 /// Stream-scan MIME part headers for an attachment (disposition attachment
-/// or filename, or non-text Content-Type with `name=`), stopping at the
-/// first hit or the closing boundary. Reads sequentially, allocates one
-/// reused line buffer, decodes nothing. `body` is everything after the
-/// top-level headers.
+/// or filename, non-text Content-Type with `name=`, `text/calendar`, or
+/// `message/rfc822`), including nested `multipart/*` parts and folded
+/// header lines. Stopping at the first hit or the closing outer boundary.
 pub fn parts_have_attachment<R: std::io::Read>(body: R, boundary: &str) -> bool {
     use std::io::BufRead;
-    let marker = format!("--{}", boundary);
-    let end_marker = format!("{}--", marker);
+    const MAX_MULTIPART_DEPTH: usize = 8;
+    let check_header = |hdr: &str| -> (bool, Option<String>) {
+        let Some((k, v)) = hdr.split_once(':') else {
+            return (false, None);
+        };
+        let key = k.trim().to_ascii_lowercase();
+        let val = v.trim();
+        let val_lower = val.to_ascii_lowercase();
+        if key == "content-disposition" {
+            if val_lower.contains("attachment") || val_lower.contains("filename=") {
+                return (true, None);
+            }
+        } else if key == "content-type" {
+            if (val_lower.contains("name=") && !val_lower.starts_with("text/"))
+                || val_lower.starts_with("text/calendar")
+                || val_lower.starts_with("message/rfc822")
+            {
+                return (true, None);
+            }
+            if val_lower.starts_with("multipart/") {
+                if let Some(b) = content_type_params(val).1.get("boundary").cloned() {
+                    if !b.is_empty() {
+                        return (false, Some(b));
+                    }
+                }
+            }
+        }
+        (false, None)
+    };
+    let mut stack: Vec<(String, String)> = vec![(format!("--{}", boundary), format!("--{}--", boundary))];
     let mut reader = std::io::BufReader::with_capacity(32 * 1024, body);
     let mut line: Vec<u8> = Vec::with_capacity(1024);
     let mut in_part_headers = false;
+    let mut pending_hdr = String::new();
+    let mut nested_boundary: Option<String> = None;
     loop {
         line.clear();
         match reader.read_until(b'\n', &mut line) {
@@ -1087,39 +1132,74 @@ pub fn parts_have_attachment<R: std::io::Read>(body: R, boundary: &str) -> bool 
         while matches!(t.last(), Some(b'\n' | b'\r' | b' ' | b'\t')) {
             t = &t[..t.len() - 1];
         }
-        if t == marker.as_bytes() {
-            in_part_headers = true;
+        // Check active boundary stack from innermost to outermost.
+        let mut matched_end: Option<usize> = None;
+        let mut matched_open: Option<usize> = None;
+        for (idx, (m, em)) in stack.iter().enumerate().rev() {
+            if t == em.as_bytes() {
+                matched_end = Some(idx);
+                break;
+            }
+            if t == m.as_bytes() {
+                matched_open = Some(idx);
+                break;
+            }
+        }
+        if let Some(idx) = matched_end {
+            pending_hdr.clear();
+            nested_boundary = None;
+            in_part_headers = false;
+            stack.truncate(idx);
+            if stack.is_empty() {
+                return false;
+            }
             continue;
         }
-        if t == end_marker.as_bytes() {
-            return false;
+        if let Some(idx) = matched_open {
+            pending_hdr.clear();
+            nested_boundary = None;
+            stack.truncate(idx + 1);
+            in_part_headers = true;
+            continue;
         }
         if !in_part_headers {
             continue;
         }
         if t.is_empty() {
+            if !pending_hdr.is_empty() {
+                let (hit, bnd) = check_header(&pending_hdr);
+                if hit {
+                    return true;
+                }
+                if bnd.is_some() {
+                    nested_boundary = bnd;
+                }
+                pending_hdr.clear();
+            }
+            if let Some(b) = nested_boundary.take() {
+                if stack.len() < MAX_MULTIPART_DEPTH {
+                    stack.push((format!("--{}", b), format!("--{}--", b)));
+                }
+            }
             in_part_headers = false;
             continue;
         }
-        // Header line (possibly folded — sufficient for a presence scan).
-        let lower_start = t
-            .iter()
-            .take(24)
-            .map(|b| b.to_ascii_lowercase())
-            .collect::<Vec<u8>>();
-        let is_disp = lower_start.starts_with(b"content-disposition:");
-        let is_ctype = lower_start.starts_with(b"content-type:");
-        if is_disp {
-            let v = String::from_utf8_lossy(t).to_ascii_lowercase();
-            if v.contains("attachment") || v.contains("filename=") {
-                return true;
-            }
-        } else if is_ctype {
-            let v = String::from_utf8_lossy(t).to_ascii_lowercase();
-            if (v.contains("name=") && !v.contains("text/")) || v.contains("text/calendar") {
-                return true;
-            }
+        if matches!(line.first(), Some(b' ' | b'\t')) && !pending_hdr.is_empty() {
+            pending_hdr.push(' ');
+            pending_hdr.push_str(String::from_utf8_lossy(t).trim_start());
+            continue;
         }
+        if !pending_hdr.is_empty() {
+            let (hit, bnd) = check_header(&pending_hdr);
+            if hit {
+                return true;
+            }
+            if bnd.is_some() {
+                nested_boundary = bnd;
+            }
+            pending_hdr.clear();
+        }
+        pending_hdr.push_str(&String::from_utf8_lossy(t));
     }
 }
 
@@ -1271,15 +1351,10 @@ pub fn build_message(c: &ComposeMessage) -> Vec<u8> {
     }
     headers.push_str(&format!("Subject: {}\r\n", encode_header_value(&c.subject)));
     headers.push_str(&format!("Date: {}\r\n", format_date(ts)));
-    if let Some(mid) = &c.message_id {
-        headers.push_str(&format!(
-            "Message-ID: {}\r\n",
-            if mid.starts_with('<') {
-                mid.clone()
-            } else {
-                format!("<{}>", mid)
-            }
-        ));
+    if let Some(mid) = c.message_id.as_deref().filter(|s| !s.trim().is_empty()) {
+        if let Some(a) = angle_id(mid) {
+            headers.push_str(&format!("Message-ID: {}\r\n", a));
+        }
     }
     if let Some(mid) = c.in_reply_to.as_deref().filter(|s| !s.trim().is_empty()) {
         if let Some(a) = angle_id(mid) {
@@ -1294,7 +1369,24 @@ pub fn build_message(c: &ComposeMessage) -> Vec<u8> {
     }
     headers.push_str("MIME-Version: 1.0\r\n");
 
-    let boundary_seed = format!("bya-{}-{}", ts, std::process::id());
+    let boundary_seed = {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static BND_SEQ: AtomicU64 = AtomicU64::new(0);
+        let ns = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let seq = BND_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut h = simple_hash(&format!("{ts}:{ns}:{}:{seq}", std::process::id()).into_bytes());
+        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+            use std::io::Read;
+            let mut rnd = [0u8; 8];
+            if f.read_exact(&mut rnd).is_ok() {
+                h ^= u64::from_le_bytes(rnd);
+            }
+        }
+        format!("bya-{ts}-{h:016x}")
+    };
     let text_with_sig = with_signature(&c.text_body, c.signature.as_deref());
     let html_with_sig = c
         .html_body
@@ -1343,19 +1435,16 @@ pub fn build_message(c: &ComposeMessage) -> Vec<u8> {
             );
         }
         for att in extra_attach.drain(..) {
-            let fname = att.filename.clone().unwrap_or_else(|| "attachment".into());
+            let fname = strip_header_ctl(att.filename.as_deref().unwrap_or("attachment"));
             let fname_enc = if needs_encoding(&fname) {
                 encode_header_value(&fname)
             } else {
-                fname.replace('"', "%22")
+                fname.replace('\\', "\\\\").replace('"', "\\\"")
             };
+            let ctype = strip_header_ctl(&att.content_type);
             body_out.extend_from_slice(format!("--{}\r\n", outer).as_bytes());
             body_out.extend_from_slice(
-                format!(
-                    "Content-Type: {}; name=\"{}\"\r\n",
-                    att.content_type, fname_enc
-                )
-                .as_bytes(),
+                format!("Content-Type: {}; name=\"{}\"\r\n", ctype, fname_enc).as_bytes(),
             );
             body_out.extend_from_slice(
                 format!(
@@ -1366,9 +1455,9 @@ pub fn build_message(c: &ComposeMessage) -> Vec<u8> {
             );
             body_out.extend_from_slice(b"Content-Transfer-Encoding: base64\r\n");
             if let Some(cid) = &att.content_id {
-                body_out.extend_from_slice(
-                    format!("Content-ID: <{}>\r\n", cid.trim_matches(['<', '>'])).as_bytes(),
-                );
+                if let Some(a) = angle_id(cid) {
+                    body_out.extend_from_slice(format!("Content-ID: {}\r\n", a).as_bytes());
+                }
             }
             body_out.extend_from_slice(b"\r\n");
             body_out.extend_from_slice(wrap76(&b64_encode(&att.data)).as_bytes());

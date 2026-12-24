@@ -761,6 +761,8 @@ struct CalForm {
     date: String,
     start_time: String,
     end_time: String,
+    /// Multi-day duration preserved across edits (all-day: ≥1, timed: ≥0).
+    span_days: i64,
     location: String,
     description: String,
     all_day: bool,
@@ -786,6 +788,7 @@ impl CalForm {
             date: format_ymd(day),
             start_time: "09:00".into(),
             end_time: "10:00".into(),
+            span_days: 0,
             location: String::new(),
             description: String::new(),
             all_day: false,
@@ -1544,6 +1547,16 @@ struct PendingResult {
     notify: bool,
 }
 
+/// Live per-account progress emitted while a sync is running.
+enum SyncProgress {
+    Started {
+        account_id: String,
+        name: String,
+        index: usize,
+        total: usize,
+    },
+}
+
 /// Live connection state of one account in Settings › Accounts.
 #[derive(Clone, Debug)]
 enum AccountHealthState {
@@ -1801,6 +1814,8 @@ struct ByaMailApp {
     show_settings: bool,
     settings_tab: SettingsTab,
     confirm_delete: bool,
+    /// Exact `(folder, id, subject)` captured when opening the delete dialog.
+    confirm_delete_target: Option<(String, String, String)>,
     auto_sync_done: bool,
     /// ThemeMode currently applied by the renderer; None forces re-apply.
     applied_mode: Option<ThemeMode>,
@@ -1823,9 +1838,22 @@ struct ByaMailApp {
     contact_email: String,
     contact_phone: String,
     pending: Option<Receiver<PendingResult>>,
+    /// Live per-account progress updates for the running sync.
+    sync_progress_rx: Option<Receiver<SyncProgress>>,
+    /// `(account_id, display_name)` entries currently syncing.
+    syncing_accounts: Vec<(String, String)>,
+    /// `(account_id, display_name)` entries remaining in the active sync run.
+    sync_queue: Vec<(String, String)>,
+    /// Current `(1-based index, total)` position in the active sync run.
+    sync_progress: Option<(usize, usize)>,
     /// Outgoing message delivery runs independently of sync jobs, so
     /// clicking Send during a background sync is never silently ignored.
     send_rx: Option<Receiver<PendingResult>>,
+    /// Fingerprint of the compose draft being delivered by `send_rx`, so
+    /// completion never clears a newer or edited draft.
+    compose_send_snapshot: Option<ComposeFingerprint>,
+    /// True while a background polling loop is active (prevents duplicates).
+    poll_active: bool,
     /// Contact harvest (senders from mail) runs off the UI thread.
     contacts_rx: Option<Receiver<Vec<Contact>>>,
     contacts_harvest_started: bool,
@@ -2033,6 +2061,7 @@ impl ByaMailApp {
             cal_form,
             cal_new_name: String::new(),
             confirm_delete: false,
+            confirm_delete_target: None,
             auto_sync_done: standalone,
             settings,
             applied_mode: None,
@@ -2051,7 +2080,13 @@ impl ByaMailApp {
             contact_email: String::new(),
             contact_phone: String::new(),
             pending: None,
+            sync_progress_rx: None,
+            syncing_accounts: Vec::new(),
+            sync_queue: Vec::new(),
+            sync_progress: None,
             send_rx: None,
+            compose_send_snapshot: None,
+            poll_active: false,
             contacts_rx: None,
             contacts_harvest_started: false,
             contacts_dirty: false,
@@ -3101,6 +3136,23 @@ impl ByaMailApp {
 
     fn act_selected_confirmed(&mut self, op: &str, confirmed: bool) {
         if op == "delete" && !confirmed && self.settings.confirm_delete {
+            let Some(id) = self.selected_id.clone() else {
+                return;
+            };
+            let folder = self.selected_folder.clone();
+            let subject = self
+                .message
+                .as_ref()
+                .filter(|m| m.folder == folder && m.id == id)
+                .map(|m| m.subject.clone())
+                .or_else(|| {
+                    self.metas
+                        .iter()
+                        .find(|m| m.folder.as_ref() == folder.as_str() && m.id == id)
+                        .map(|m| m.subject.clone())
+                })
+                .unwrap_or_default();
+            self.confirm_delete_target = Some((folder, id, subject));
             self.confirm_delete = true;
             return;
         }
@@ -3112,6 +3164,12 @@ impl ByaMailApp {
             return;
         }
         let folder = self.selected_folder.clone();
+        self.act_on_target(&folder, &id, op);
+    }
+
+    fn act_on_target(&mut self, folder: &str, id: &str, op: &str) {
+        let folder = folder.to_string();
+        let id = id.to_string();
         let mut training: Option<(u32, u32)> = None;
         let result = match op {
             "delete" => self.store.delete_message(&folder, &id),
@@ -3560,9 +3618,16 @@ impl ByaMailApp {
             match rx.try_recv() {
                 Ok(res) => {
                     self.send_rx = None;
+                    let snap = self.compose_send_snapshot.take();
                     if let Some(rest) = res.text.strip_prefix("OK:") {
                         self.set_status(rest.trim().to_string());
-                        self.compose = None;
+                        let still_same = match (&self.compose, &snap) {
+                            (Some(c), Some(s)) => compose_fingerprint(c) == *s,
+                            _ => false,
+                        };
+                        if still_same {
+                            self.compose = None;
+                        }
                         self.profile = Profile::load(&self.profile_dir);
                         self.refresh_folders();
                         self.refresh_messages();
@@ -3582,6 +3647,7 @@ impl ByaMailApp {
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.send_rx = None;
+                    self.compose_send_snapshot = None;
                     let err = "Send failed: delivery worker stopped unexpectedly".to_string();
                     self.set_status(format!("Failed: {err}"));
                     if let Some(c) = &mut self.compose {
@@ -3688,15 +3754,27 @@ impl ByaMailApp {
         // Deferred startup load lands here (folders/calendars always apply;
         // metas only if the user hasn't navigated/searched meanwhile).
         let mut startup_hit = None;
+        let mut startup_disconnected = false;
         // Hold the startup data until the first frame has rendered,
         // so its presentation is not delayed/repainted by the apply.
         let startup_held = !self.first_frame_rendered;
         if !startup_held {
             if let Some(rx) = &self.startup_rx {
-                if let Ok(v) = rx.try_recv() {
-                    startup_hit = Some(v);
+                match rx.try_recv() {
+                    Ok(v) => startup_hit = Some(v),
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        startup_disconnected = true;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
                 }
             }
+        }
+        if startup_disconnected {
+            self.startup_rx = None;
+            if self.status == "Loading…" {
+                self.set_status("Failed: startup load stopped unexpectedly");
+            }
+            return true;
         }
         if let Some(data) = startup_hit {
             self.startup_rx = None;
@@ -3730,10 +3808,19 @@ impl ByaMailApp {
         }
         // Background search results land here off the UI thread's back.
         let mut search_hit = None;
+        let mut search_disconnected = false;
         if let Some(rx) = &self.search_rx {
-            if let Ok(v) = rx.try_recv() {
-                search_hit = Some(v);
+            match rx.try_recv() {
+                Ok(v) => search_hit = Some(v),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    search_disconnected = true;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
+        }
+        if search_disconnected {
+            self.search_rx = None;
+            return true;
         }
         if let Some((gen, metas)) = search_hit {
             self.search_rx = None;
@@ -3776,14 +3863,43 @@ impl ByaMailApp {
             }
             return true;
         }
+        let mut progress_hit = false;
+        let mut progress_disconnected = false;
+        if let Some(rx) = &self.sync_progress_rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(SyncProgress::Started {
+                        account_id,
+                        name,
+                        index,
+                        total,
+                    }) => {
+                        self.syncing_accounts.clear();
+                        self.syncing_accounts.push((account_id.clone(), name));
+                        self.sync_queue.retain(|(id, _)| id != &account_id);
+                        self.sync_progress = Some((index, total));
+                        progress_hit = true;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        progress_disconnected = true;
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                }
+            }
+        }
+        if progress_disconnected {
+            self.sync_progress_rx = None;
+        }
         let Some(rx) = &self.pending else {
-            return health_hit;
+            return health_hit || progress_hit;
         };
         match rx.try_recv() {
             Ok(res) => {
                 self.pending = None;
                 let was_sync = self.pending_label == "Get Messages…";
                 self.pending_label.clear();
+                self.clear_sync_progress();
                 let quiet = std::mem::take(&mut self.pending_quiet);
                 if self.push_after_pending {
                     self.push_after_pending = false;
@@ -3854,13 +3970,38 @@ impl ByaMailApp {
             }
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 self.pending = None;
-                self.account_signin_active = false;
+                let label = std::mem::take(&mut self.pending_label);
+                let was_signin = self.account_signin_active;
                 self.pending_quiet = false;
-                self.pending_label.clear();
+                self.clear_sync_progress();
+                if self.push_after_pending {
+                    self.push_after_pending = false;
+                    self.push_requested = true;
+                }
+                let err_msg = if label.is_empty() {
+                    "operation stopped unexpectedly".to_string()
+                } else {
+                    format!("{} stopped unexpectedly", label.trim_end_matches('…'))
+                };
+                self.set_status(format!("Failed: {err_msg}"));
+                if was_signin {
+                    self.account_signin_finished(Err(err_msg));
+                }
+                if !self.pending_idle_accounts.is_empty() {
+                    let queued = std::mem::take(&mut self.pending_idle_accounts);
+                    self.start_sync_accounts(cx, true, Some(queued));
+                }
                 true
             }
-            Err(std::sync::mpsc::TryRecvError::Empty) => health_hit,
+            Err(std::sync::mpsc::TryRecvError::Empty) => health_hit || progress_hit,
         }
+    }
+
+    fn clear_sync_progress(&mut self) {
+        self.sync_progress_rx = None;
+        self.syncing_accounts.clear();
+        self.sync_queue.clear();
+        self.sync_progress = None;
     }
 
     /// Poll the background-thread channels until the pending jobs
@@ -3869,6 +4010,10 @@ impl ByaMailApp {
     /// sync/send) is outstanding so results land on the next frame,
     /// then relaxes to 200 ms for the long-lived IMAP IDLE watcher.
     fn start_poll(&mut self, cx: &mut Context<Self>) {
+        if self.poll_active {
+            return;
+        }
+        self.poll_active = true;
         cx.spawn(async move |this, cx| {
             let mut wait = Duration::from_millis(16);
             loop {
@@ -3891,6 +4036,9 @@ impl ByaMailApp {
                             && app.idle_rx.is_none()
                             && app.message_rx.is_none()
                             && !health_checking;
+                        if done {
+                            app.poll_active = false;
+                        }
                         let fast = app.pending.is_some()
                             || app.send_rx.is_some()
                             || app.contacts_rx.is_some()
@@ -3993,6 +4141,11 @@ impl ByaMailApp {
             return;
         }
         let (tx, rx) = channel::<PendingResult>();
+        let (prog_tx, prog_rx) = channel::<SyncProgress>();
+        let initial_queue: Vec<(String, String)> = accounts
+            .iter()
+            .map(|a| (a.id.clone(), account_display_label(a)))
+            .collect();
         let dir = self.profile_dir.clone();
         let store = self.store.clone();
         thread::spawn(move || {
@@ -4004,16 +4157,7 @@ impl ByaMailApp {
             let synced_accounts: Vec<String> = accounts.iter().map(|a| a.id.clone()).collect();
             let display_names: HashMap<String, String> = accounts
                 .iter()
-                .map(|a| {
-                    let label = if !a.name.trim().is_empty() {
-                        a.name.clone()
-                    } else if !a.email.trim().is_empty() {
-                        a.email.clone()
-                    } else {
-                        a.id.clone()
-                    };
-                    (a.id.clone(), label)
-                })
+                .map(|a| (a.id.clone(), account_display_label(a)))
                 .collect();
             let mut parts: Vec<String> = Vec::new();
             let mut new_unread_map: HashMap<String, Vec<String>> = HashMap::new();
@@ -4026,6 +4170,22 @@ impl ByaMailApp {
                 &accounts,
                 &opts,
                 &mut |ev| match ev {
+                    SyncEvent::AccountStarted {
+                        account,
+                        index,
+                        total,
+                    } => {
+                        let name = display_names
+                            .get(account)
+                            .cloned()
+                            .unwrap_or_else(|| account.clone());
+                        let _ = prog_tx.send(SyncProgress::Started {
+                            account_id: account.clone(),
+                            name,
+                            index: *index,
+                            total: *total,
+                        });
+                    }
                     SyncEvent::Mail { .. } | SyncEvent::Calendar { .. } => {
                         parts.push(ev.to_string());
                     }
@@ -4094,6 +4254,10 @@ impl ByaMailApp {
             });
         });
         self.pending = Some(rx);
+        self.sync_progress_rx = Some(prog_rx);
+        self.syncing_accounts.clear();
+        self.sync_queue = initial_queue;
+        self.sync_progress = None;
         self.pending_quiet = quiet;
         self.pending_label = "Get Messages…".to_string();
         if !quiet {
@@ -4209,6 +4373,7 @@ impl ByaMailApp {
                         notify: false,
                     });
                 });
+                self.compose_send_snapshot = self.compose.as_ref().map(compose_fingerprint);
                 self.send_rx = Some(rx);
                 if let Some(c) = &mut self.compose {
                     c.error.clear();
@@ -4312,7 +4477,7 @@ impl ByaMailApp {
             .collect();
         let mut done = 0usize;
         for id in &unread {
-            if self.store.toggle_flags(&folder, id, Flags::SEEN).is_ok() {
+            if self.store.add_flags(&folder, id, Flags::SEEN).is_ok() {
                 done += 1;
             }
         }
@@ -4326,7 +4491,9 @@ impl ByaMailApp {
         if self.viewed_new_folder.as_deref() == Some(folder.as_str()) {
             self.viewed_new_folder = None;
         }
-        self.push_requested = true;
+        if done > 0 {
+            self.push_requested = true;
+        }
         self.refresh_folders();
         self.set_status(format!(
             "Marked {done} message{} in {folder} as read",
@@ -4728,6 +4895,7 @@ impl ByaMailApp {
             self.set_status("Compose discarded");
         } else if self.confirm_delete {
             self.confirm_delete = false;
+            self.confirm_delete_target = None;
         } else if self.confirm_delete_folder.is_some() {
             self.confirm_delete_folder = None;
         } else if self.show_new_folder {
@@ -7570,11 +7738,23 @@ impl ByaMailApp {
         }
         let ts = bya_mime::now_unix();
         c.date = Some(ts);
-        c.message_id = Some(bya_mime::make_message_id(
-            ts,
-            (ts as u64).wrapping_mul(0x9E3779B97F4A7C15),
-            &account.email,
-        ));
+        c.message_id = Some({
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static INV_SEQ: AtomicU64 = AtomicU64::new(0);
+            let ns = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0);
+            let seq = INV_SEQ.fetch_add(1, Ordering::Relaxed);
+            bya_mime::make_message_id(
+                ts,
+                (ts as u64).wrapping_mul(0x9E3779B97F4A7C15)
+                    ^ ns
+                    ^ seq.rotate_left(17)
+                    ^ (std::process::id() as u64).rotate_left(33),
+                &account.email,
+            )
+        });
         let raw = bya_mime::build_message(&c);
 
         // Guards first: a recorded partstat or imported event must mean the
@@ -7588,11 +7768,11 @@ impl ByaMailApp {
             return;
         }
         if self.pending.is_some() {
+            self.set_status("Busy — wait for the current operation to finish before replying");
             return;
         }
 
-        let mut invites = imip::InviteStore::load(&self.profile_dir);
-        invites.upsert(imip::InviteRecord {
+        let record = imip::InviteRecord {
             uid: inv.uid.clone(),
             method: inv.method.clone(),
             organizer: inv.organizer.email.clone(),
@@ -7606,13 +7786,8 @@ impl ByaMailApp {
             sequence: inv.sequence,
             message: format!("{}#{}", msg.folder, msg.id),
             updated: bya_mime::now_unix(),
-        });
-        if partstat == "ACCEPTED" {
-            let cal = CalendarStore::new(&self.profile_dir);
-            let def = cal.ensure_default();
-            let _ = cal.import_into(&def.id, &inv.raw);
-        }
-        self.reading_cache = None;
+        };
+        let import_raw = (partstat == "ACCEPTED").then(|| inv.raw.clone());
 
         let store = self.store.clone();
         let profile_dir = self.profile_dir.clone();
@@ -7620,7 +7795,16 @@ impl ByaMailApp {
         thread::spawn(move || {
             let text =
                 match bya_app::send::send_message(&store, &profile_dir, &account, &c, &raw) {
-                    Ok(sent) => format!("OK: Sent — {}", sent.server_reply),
+                    Ok(sent) => {
+                        let mut invites = imip::InviteStore::load(&profile_dir);
+                        invites.upsert(record);
+                        if let Some(ics) = import_raw {
+                            let cal = CalendarStore::new(&profile_dir);
+                            let def = cal.ensure_default();
+                            let _ = cal.import_into(&def.id, &ics);
+                        }
+                        format!("OK: Sent — {}", sent.server_reply)
+                    }
                     Err(e) => format!("ERR: {}", e),
                 };
             let _ = tx.send(PendingResult {
@@ -7634,6 +7818,7 @@ impl ByaMailApp {
         });
         self.pending = Some(rx);
         self.pending_label = "Replying…".to_string();
+        self.reading_cache = None;
         self.start_poll(cx);
     }
 
@@ -8191,10 +8376,7 @@ impl ByaMailApp {
                                 )),
                         )
                         .child(self.icon_button(
-                            SharedString::from(format!(
-                                "att-save-{}",
-                                att.filename.as_deref().unwrap_or("x")
-                            )),
+                            SharedString::from(format!("att-save-{}", att_idx)),
                             KitIcon::Download,
                             "Save…",
                             true,
@@ -8526,6 +8708,33 @@ impl ByaMailApp {
             )
         } else if sending {
             (p.warning, "Sending…".to_string())
+        } else if self.pending.is_some() && self.pending_label == "Get Messages…" {
+            let active: Vec<String> = self
+                .syncing_accounts
+                .iter()
+                .map(|(_, name)| name.clone())
+                .collect();
+            let next: Vec<String> = self
+                .sync_queue
+                .iter()
+                .map(|(_, name)| name.clone())
+                .collect();
+            let idle_queued: Vec<String> = self
+                .pending_idle_accounts
+                .iter()
+                .map(|id| {
+                    self.profile
+                        .accounts
+                        .iter()
+                        .find(|a| &a.id == id)
+                        .map(account_display_label)
+                        .unwrap_or_else(|| id.clone())
+                })
+                .collect();
+            (
+                p.warning,
+                format_sync_status(&active, self.sync_progress, &next, &idle_queued),
+            )
         } else if busy {
             (
                 p.warning,
@@ -9781,14 +9990,23 @@ impl ByaMailApp {
     fn confirm_delete_overlay(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let p = palette(cx);
         let subject = self
-            .message
+            .confirm_delete_target
             .as_ref()
-            .map(|m| {
-                if m.subject.is_empty() {
+            .map(|(_, _, s)| {
+                if s.is_empty() {
                     "(no subject)".to_string()
                 } else {
-                    truncate(&m.subject, 80)
+                    truncate(s, 80)
                 }
+            })
+            .or_else(|| {
+                self.message.as_ref().map(|m| {
+                    if m.subject.is_empty() {
+                        "(no subject)".to_string()
+                    } else {
+                        truncate(&m.subject, 80)
+                    }
+                })
             })
             .unwrap_or_default();
         // Title names the object; body adds only the consequence.
@@ -9808,7 +10026,10 @@ impl ByaMailApp {
                 BtnStyle::Normal,
                 true,
                 cx,
-                |app, _cx| app.confirm_delete = false,
+                |app, _cx| {
+                    app.confirm_delete = false;
+                    app.confirm_delete_target = None;
+                },
             ))
             .child(self.button(
                 "confirm-delete-yes",
@@ -9818,7 +10039,9 @@ impl ByaMailApp {
                 cx,
                 |app, _cx| {
                     app.confirm_delete = false;
-                    app.act_selected_confirmed("delete", true);
+                    if let Some((folder, id, _)) = app.confirm_delete_target.take() {
+                        app.act_on_target(&folder, &id, "delete");
+                    }
                 },
             ));
         self.overlay_shell_with_footer(
@@ -10343,6 +10566,42 @@ impl ByaMailApp {
         }
         root.into_any_element()
     }
+}
+
+/// Human-friendly account label for status messages and notifications.
+fn account_display_label(a: &Account) -> String {
+    if !a.name.trim().is_empty() {
+        a.name.clone()
+    } else if !a.email.trim().is_empty() {
+        a.email.clone()
+    } else {
+        a.id.clone()
+    }
+}
+
+/// Live status-bar text while syncing accounts, showing active names,
+/// `(index/total)` progress, upcoming accounts in the batch, and any
+/// IMAP IDLE pushes queued to run next.
+fn format_sync_status(
+    active: &[String],
+    progress: Option<(usize, usize)>,
+    next: &[String],
+    idle_queued: &[String],
+) -> String {
+    let head = match (progress, active.is_empty()) {
+        (Some((_, 1)), false) | (None, false) => format!("Syncing: {}", active.join(" · ")),
+        (Some((idx, total)), false) => format!("Syncing ({idx}/{total}): {}", active.join(" · ")),
+        (Some((idx, total)), true) => format!("Syncing ({idx}/{total})…"),
+        (None, true) => "Syncing…".to_string(),
+    };
+    let mut parts = vec![head];
+    if !next.is_empty() {
+        parts.push(format!("Next: {}", next.join(", ")));
+    }
+    if !idle_queued.is_empty() {
+        parts.push(format!("Queued: {}", idle_queued.join(", ")));
+    }
+    parts.join("  ·  ")
 }
 
 /// Status-bar text for a finished sync, in the `OK:`/`ERR:` form
@@ -11060,6 +11319,42 @@ mod tests {
                 Group("X/Y".into()),
                 Folder(6),
             ]
+        );
+    }
+
+    #[test]
+    fn format_sync_status_shows_active_and_upcoming_accounts() {
+        assert_eq!(format_sync_status(&[], None, &[], &[]), "Syncing…");
+        assert_eq!(
+            format_sync_status(
+                &["Trabalho".into()],
+                Some((1, 1)),
+                &[],
+                &[]
+            ),
+            "Syncing: Trabalho"
+        );
+        assert_eq!(
+            format_sync_status(
+                &["Trabalho".into()],
+                Some((2, 4)),
+                &["Pessoal".into(), "Vendas".into()],
+                &["Suporte".into()]
+            ),
+            "Syncing (2/4): Trabalho  ·  Next: Pessoal, Vendas  ·  Queued: Suporte"
+        );
+        assert_eq!(
+            format_sync_status(
+                &["Conta A".into(), "Conta B".into()],
+                Some((2, 5)),
+                &["Conta C".into()],
+                &[]
+            ),
+            "Syncing (2/5): Conta A · Conta B  ·  Next: Conta C"
+        );
+        assert_eq!(
+            format_sync_status(&[], None, &["Gmail".into(), "Work".into()], &[]),
+            "Syncing…  ·  Next: Gmail, Work"
         );
     }
 

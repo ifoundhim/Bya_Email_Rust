@@ -61,12 +61,19 @@ pub fn tokenize(html: &str) -> Vec<Token<'_>> {
         let rest = &html[i..];
         // Comments / doctype / processing instructions.
         let other_end = if let Some(stripped) = rest.strip_prefix("<!--") {
-            Some(
-                stripped
-                    .find("-->")
-                    .map(|e| 4 + e + 3)
-                    .unwrap_or(rest.len()),
-            )
+            // HTML5 abruptly closed comments: `<!-->` and `<!--->`.
+            if stripped.starts_with('>') {
+                Some(5)
+            } else if stripped.starts_with("->") {
+                Some(6)
+            } else {
+                Some(
+                    stripped
+                        .find("-->")
+                        .map(|e| 4 + e + 3)
+                        .unwrap_or(rest.len()),
+                )
+            }
         } else if rest.starts_with("<!") || rest.starts_with("<?") {
             Some(rest.find('>').map(|e| e + 1).unwrap_or(rest.len()))
         } else {
@@ -99,7 +106,7 @@ pub fn tokenize(html: &str) -> Vec<Token<'_>> {
         let tag_len = name_start + name_len + gt + 1;
         let name = rest[name_start..name_start + name_len].to_ascii_lowercase();
         let inner = &rest[name_start + name_len..tag_len - 1];
-        let self_closing = inner.trim_end().ends_with('/');
+        let self_closing = tag_is_self_closing(inner);
         if text_start < i {
             out.push(Token::Text(&html[text_start..i]));
         }
@@ -109,8 +116,10 @@ pub fn tokenize(html: &str) -> Vec<Token<'_>> {
             self_closing,
             attrs: if closing {
                 ""
+            } else if self_closing {
+                inner.trim_end().strip_suffix('/').unwrap_or(inner)
             } else {
-                inner.trim_end_matches('/')
+                inner
             },
             raw: &html[i..i + tag_len],
         });
@@ -118,9 +127,8 @@ pub fn tokenize(html: &str) -> Vec<Token<'_>> {
         text_start = i;
         // Raw-text elements: their content is never markup.
         if !closing && matches!(name.as_str(), "script" | "style" | "title" | "textarea") {
-            let lower_rest = html[i..].to_ascii_lowercase();
-            let close = format!("</{name}");
-            let end = lower_rest.find(&close).unwrap_or(lower_rest.len());
+            let end = find_raw_text_close(&html.as_bytes()[i..], name.as_bytes())
+                .unwrap_or(bytes.len() - i);
             if end > 0 {
                 out.push(Token::Text(&html[i..i + end]));
             }
@@ -145,6 +153,96 @@ fn find_tag_end(s: &str) -> Option<usize> {
             None if b == b'>' => return Some(i),
             None => {}
         }
+    }
+    None
+}
+
+/// True when `inner` ends with a standalone `/` self-closing marker rather
+/// than a `/` inside a quoted or unquoted attribute value (e.g. an unquoted
+/// URL `href=https://example.com/`).
+fn tag_is_self_closing(inner: &str) -> bool {
+    let b = inner.trim_end().as_bytes();
+    if b.last() != Some(&b'/') {
+        return false;
+    }
+    let last = b.len() - 1;
+    let mut i = 0;
+    while i < last {
+        // Skip whitespace.
+        while i < last && b[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= last {
+            return true;
+        }
+        if b[i] == b'/' {
+            return i == last;
+        }
+        // Attribute name.
+        let name_start = i;
+        while i < last && !b[i].is_ascii_whitespace() && b[i] != b'=' && b[i] != b'/' {
+            i += 1;
+        }
+        if i == name_start {
+            i += 1;
+            continue;
+        }
+        while i < last && b[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < last && b[i] == b'=' {
+            i += 1;
+            while i < last && b[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= last {
+                return false;
+            }
+            if b[i] == b'"' || b[i] == b'\'' {
+                let q = b[i];
+                i += 1;
+                while i < last && b[i] != q {
+                    i += 1;
+                }
+                if i < last {
+                    i += 1;
+                } else {
+                    return false;
+                }
+            } else {
+                // Unquoted attribute value extends to whitespace (including any `/`).
+                while i < b.len() && !b[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                if i >= b.len() {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Find `</name` (ASCII case-insensitive) followed by whitespace, `/`, `>`,
+/// or EOF without allocating a lowercased copy of the entire remainder.
+fn find_raw_text_close(hay: &[u8], name: &[u8]) -> Option<usize> {
+    let need = 2 + name.len();
+    if hay.len() < need {
+        return None;
+    }
+    let mut i = 0;
+    while i + need <= hay.len() {
+        if hay[i] == b'<'
+            && hay[i + 1] == b'/'
+            && hay[i + 2..i + need].eq_ignore_ascii_case(name)
+        {
+            match hay.get(i + need) {
+                None => return Some(i),
+                Some(b) if b.is_ascii_whitespace() || *b == b'/' || *b == b'>' => return Some(i),
+                _ => {}
+            }
+        }
+        i += 1;
     }
     None
 }
@@ -242,6 +340,7 @@ pub fn decode_entities(s: &str) -> String {
                 num.parse::<u32>().ok()
             };
             n.map(|n| match n {
+                0 => '\u{FFFD}',
                 // Windows-1252 code points smuggled into numeric refs.
                 0x80..=0x9F => crate::cp1252_char(n as u8),
                 _ => char::from_u32(n).unwrap_or('\u{FFFD}'),
@@ -461,10 +560,13 @@ pub fn for_each_visible<'a>(tokens: &[Token<'a>], mut f: impl FnMut(&Token<'a>))
                 attrs,
                 ..
             } if !is_void(name)
-                && !*self_closing
-                && (is_invisible_element(name) || is_hidden(attrs)) =>
+                && (is_invisible_element(name) || (!*self_closing && is_hidden(attrs))) =>
             {
-                skip = Some((name.clone(), 1));
+                if *self_closing && is_invisible_element(name) {
+                    // Self-closing invisible element (e.g. `<script/>`): drop just the tag.
+                } else {
+                    skip = Some((name.clone(), 1));
+                }
             }
             Token::Tag {
                 name,

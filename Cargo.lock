@@ -947,7 +947,7 @@ checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
 
 [[package]]
 name = "bya-app"
-version = "2.0.7"
+version = "2.0.8"
 dependencies = [
  "bya-calendar",
  "bya-core",
@@ -960,7 +960,7 @@ dependencies = [
 
 [[package]]
 name = "bya-calendar"
-version = "2.0.7"
+version = "2.0.8"
 dependencies = [
  "bya-core",
  "bya-proto",
@@ -970,7 +970,7 @@ dependencies = [
 
 [[package]]
 name = "bya-cli"
-version = "2.0.7"
+version = "2.0.8"
 dependencies = [
  "bya-app",
  "bya-calendar",
@@ -984,7 +984,7 @@ dependencies = [
 
 [[package]]
 name = "bya-core"
-version = "2.0.7"
+version = "2.0.8"
 dependencies = [
  "keyring",
  "serde",
@@ -993,7 +993,7 @@ dependencies = [
 
 [[package]]
 name = "bya-gui"
-version = "2.0.7"
+version = "2.0.8"
 dependencies = [
  "bya-app",
  "bya-calendar",
@@ -1012,7 +1012,7 @@ dependencies = [
 
 [[package]]
 name = "bya-mime"
-version = "2.0.7"
+version = "2.0.8"
 dependencies = [
  "bya-core",
  "encoding_rs",
@@ -1020,7 +1020,7 @@ dependencies = [
 
 [[package]]
 name = "bya-proto"
-version = "2.0.7"
+version = "2.0.8"
 dependencies = [
  "bya-core",
  "native-tls",
@@ -1034,7 +1034,7 @@ dependencies = [
 
 [[package]]
 name = "bya-store"
-version = "2.0.7"
+version = "2.0.8"
 dependencies = [
  "bya-core",
  "bya-mime",

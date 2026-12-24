@@ -14,7 +14,6 @@
 //! any prefix mapping (`D:`, `C:`, …) works.
 
 use std::io::{Read, Write};
-use std::net::TcpStream;
 use std::time::Duration;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -163,13 +162,32 @@ impl CalDavClient {
                         .map(|(_, v)| v.clone())
                         .ok_or_else(|| format!("caldav: HTTP {status} without Location"))?;
                     let next = resolve_redirect(&target, &loc);
-                    send_token = next.host == self.host && next.port == self.port;
+                    send_token = next.use_tls == self.use_tls
+                        && next.host.eq_ignore_ascii_case(&self.host)
+                        && next.port == self.port;
+                    if self.use_tls && !next.use_tls {
+                        return Err(format!(
+                            "caldav: refusing insecure redirect downgrade from https to http for {}",
+                            next.host
+                        ));
+                    }
                     target = next;
                 }
-                401 | 403 => {
+                401 => {
                     return Err(format!(
                         "caldav: HTTP {status} for {method} {} — the signed-in token lacks calendar access; sign in again to grant it (GUI: Settings → Sign in with Google, CLI: `bya account oauth`)", target.path
                     ));
+                }
+                403 => {
+                    if resp_body.contains("valid-sync-token") {
+                        return Err(format!("caldav: HTTP 403 valid-sync-token for {method} {}", target.path));
+                    }
+                    return Err(format!(
+                        "caldav: HTTP {status} for {method} {} — the signed-in token lacks calendar access; sign in again to grant it (GUI: Settings → Sign in with Google, CLI: `bya account oauth`)", target.path
+                    ));
+                }
+                410 => {
+                    return Err(format!("caldav: HTTP 410 valid-sync-token expired for {method} {}", target.path));
                 }
                 other => return Err(format!("caldav: HTTP {other} for {method} {}", target.path)),
             }
@@ -185,7 +203,7 @@ impl CalDavClient {
         body: Option<&str>,
         depth: Option<&str>,
     ) -> HttpResponse {
-        let stream = TcpStream::connect((target.host.as_str(), target.port))
+        let stream = crate::tcp_connect_timeout(&target.host, target.port, REQUEST_TIMEOUT)
             .map_err(|e| format!("caldav: connect {}:{}: {}", target.host, target.port, e))?;
         stream
             .set_read_timeout(Some(REQUEST_TIMEOUT))
@@ -203,6 +221,13 @@ impl CalDavClient {
             Box::new(stream)
         };
         let body = body.unwrap_or("");
+        if target.host.contains(['\r', '\n', '\0'])
+            || target.path.contains(['\r', '\n', '\0'])
+            || token.is_some_and(|t| t.contains(['\r', '\n', '\0']))
+            || depth.is_some_and(|d| d.contains(['\r', '\n', '\0']))
+        {
+            return Err("caldav: control character in HTTP header".to_string());
+        }
         let host_hdr =
             if (target.use_tls && target.port == 443) || (!target.use_tls && target.port == 80) {
                 target.host.clone()
@@ -226,8 +251,15 @@ impl CalDavClient {
             .write_all(body.as_bytes())
             .map_err(|e| e.to_string())?;
         writer.flush().map_err(|e| e.to_string())?;
+        const MAX_CALDAV_RESPONSE: u64 = 16 * 1024 * 1024;
         let mut raw = Vec::new();
-        writer.read_to_end(&mut raw).map_err(|e| e.to_string())?;
+        writer
+            .take(MAX_CALDAV_RESPONSE + 1)
+            .read_to_end(&mut raw)
+            .map_err(|e| e.to_string())?;
+        if raw.len() as u64 > MAX_CALDAV_RESPONSE {
+            return Err("caldav: response too large".to_string());
+        }
         parse_http_response(&raw)
     }
 }
@@ -263,9 +295,7 @@ fn resolve_redirect(cur: &Target, location: &str) -> Target {
             path,
         };
     }
-    if let Some(q) = location.find(['?', '#']) {
-        let _ = q;
-    }
+    let location = location.split('#').next().unwrap_or(location);
     let path = if location.starts_with('/') {
         location.to_string()
     } else {
@@ -286,6 +316,16 @@ fn split_host_path(rest: &str) -> (String, String) {
 }
 
 fn split_port(hostport: String, default: u16) -> (String, u16) {
+    if let Some(rest) = hostport.strip_prefix('[') {
+        if let Some((h, after)) = rest.split_once(']') {
+            if let Some(p) = after.strip_prefix(':') {
+                if let Ok(port) = p.parse::<u16>() {
+                    return (h.to_string(), port);
+                }
+            }
+            return (h.to_string(), default);
+        }
+    }
     match hostport.rsplit_once(':') {
         Some((h, p)) => match p.parse::<u16>() {
             Ok(port) => (h.to_string(), port),
@@ -303,14 +343,14 @@ fn nested_text(xml: &str, parent: &str, local: &str) -> Option<String> {
 }
 
 fn parse_http_response(raw: &[u8]) -> HttpResponse {
-    let text = String::from_utf8_lossy(raw);
-    let sep = text
-        .find("\r\n\r\n")
+    let sep = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
         .map(|i| (i, 4))
-        .or_else(|| text.find("\n\n").map(|i| (i, 2)))
+        .or_else(|| raw.windows(2).position(|w| w == b"\n\n").map(|i| (i, 2)))
         .ok_or("caldav: malformed HTTP response")?;
     let (head_end, sep_len) = sep;
-    let head = &text[..head_end];
+    let head = String::from_utf8_lossy(&raw[..head_end]);
     let mut lines = head.lines();
     let status_line = lines.next().ok_or("caldav: empty HTTP response")?;
     let status: u16 = status_line
@@ -324,40 +364,47 @@ fn parse_http_response(raw: &[u8]) -> HttpResponse {
             headers.push((k.trim().to_ascii_lowercase(), v.trim().to_string()));
         }
     }
-    let raw_body = &text[head_end + sep_len..];
+    let raw_body = &raw[head_end + sep_len..];
     let chunked = headers
         .iter()
         .any(|(k, v)| k == "transfer-encoding" && v.to_ascii_lowercase().contains("chunked"));
     let body = if chunked {
-        dechunk(raw_body)
+        dechunk_bytes(raw_body)
     } else {
-        raw_body.to_string()
+        String::from_utf8_lossy(raw_body).into_owned()
     };
     Ok((status, headers, body))
 }
 
-fn dechunk(body: &str) -> String {
-    let bytes = body.as_bytes();
+fn dechunk_bytes(bytes: &[u8]) -> String {
     let mut out = Vec::new();
     let mut pos = 0usize;
-    while let Some(rel) = body[pos..].find("\r\n") {
+    while let Some(rel) = bytes[pos..].windows(2).position(|w| w == b"\r\n") {
         let line_end = pos + rel;
-        let size_str = body[pos..line_end].trim().split(';').next().unwrap_or("0");
+        let size_str = String::from_utf8_lossy(&bytes[pos..line_end]);
+        let size_str = size_str.trim().split(';').next().unwrap_or("0");
         let size = usize::from_str_radix(size_str, 16).unwrap_or(0);
         if size == 0 {
             break;
         }
         let start = line_end + 2;
-        let end = (start + size).min(bytes.len());
+        let Some(end) = start.checked_add(size).filter(|&e| e <= bytes.len()) else {
+            break;
+        };
         out.extend_from_slice(&bytes[start..end]);
         pos = end;
-        if body[pos..].starts_with("\r\n") {
+        if bytes[pos..].starts_with(b"\r\n") {
             pos += 2;
-        } else if body[pos..].starts_with('\n') {
+        } else if bytes[pos..].starts_with(b"\n") {
             pos += 1;
         }
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+fn dechunk(body: &str) -> String {
+    dechunk_bytes(body.as_bytes())
 }
 
 fn request_body_principal() -> String {
@@ -424,6 +471,7 @@ struct ElementSpan {
 }
 
 /// Elements whose local name matches `local`, with raw inner XML.
+/// Skips XML comments (`<!--...-->`), `<![CDATA[...]]>`, and quoted attribute values.
 fn find_elements(xml: &str, local: &str) -> Vec<ElementSpan> {
     let mut out = Vec::new();
     let bytes = xml.as_bytes();
@@ -432,7 +480,21 @@ fn find_elements(xml: &str, local: &str) -> Vec<ElementSpan> {
         let Some(lt) = xml[i..].find('<').map(|p| i + p) else {
             break;
         };
-        let Some(gt_rel) = xml[lt..].find('>').map(|p| lt + p) else {
+        if xml[lt..].starts_with("<!--") {
+            i = xml[lt + 4..]
+                .find("-->")
+                .map(|p| lt + 4 + p + 3)
+                .unwrap_or(bytes.len());
+            continue;
+        }
+        if xml[lt..].starts_with("<![CDATA[") {
+            i = xml[lt + 9..]
+                .find("]]>")
+                .map(|p| lt + 9 + p + 3)
+                .unwrap_or(bytes.len());
+            continue;
+        }
+        let Some(gt_rel) = find_xml_tag_end(&xml[lt..]).map(|p| lt + p) else {
             break;
         };
         let mut name_end = lt + 1;
@@ -463,11 +525,10 @@ fn find_elements(xml: &str, local: &str) -> Vec<ElementSpan> {
             continue;
         }
         let close = format!("</{full}>");
-        let Some(close_rel) = xml[gt_rel + 1..].find(&close) else {
+        let Some(inner_end) = find_xml_close(xml, gt_rel + 1, &close) else {
             break;
         };
         let inner_start = gt_rel + 1;
-        let inner_end = inner_start + close_rel;
         out.push(ElementSpan {
             inner: xml[inner_start..inner_end].to_string(),
             start: lt,
@@ -476,6 +537,40 @@ fn find_elements(xml: &str, local: &str) -> Vec<ElementSpan> {
         i = inner_end + close.len();
     }
     out
+}
+
+fn find_xml_tag_end(s: &str) -> Option<usize> {
+    let mut quote: Option<u8> = None;
+    for (i, b) in s.bytes().enumerate() {
+        match quote {
+            Some(q) if b == q => quote = None,
+            Some(_) => {}
+            None if b == b'"' || b == b'\'' => quote = Some(b),
+            None if b == b'>' => return Some(i),
+            None => {}
+        }
+    }
+    None
+}
+
+fn find_xml_close(xml: &str, start: usize, close: &str) -> Option<usize> {
+    let mut i = start;
+    while i < xml.len() {
+        let lt = xml[i..].find('<').map(|p| i + p)?;
+        if xml[lt..].starts_with("<!--") {
+            i = xml[lt + 4..].find("-->").map(|p| lt + 4 + p + 3)?;
+            continue;
+        }
+        if xml[lt..].starts_with("<![CDATA[") {
+            i = xml[lt + 9..].find("]]>").map(|p| lt + 9 + p + 3)?;
+            continue;
+        }
+        if xml[lt..].starts_with(close) {
+            return Some(lt);
+        }
+        i = lt + 1;
+    }
+    None
 }
 
 fn local_name(full: &str) -> &str {

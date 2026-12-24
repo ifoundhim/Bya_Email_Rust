@@ -11,9 +11,14 @@
 
 use crate::{AppError, AppResult};
 use bya_core::*;
-use bya_proto::{authenticate_imap, authenticate_smtp, connect_imap, connect_smtp};
+use bya_proto::{
+    authenticate_imap, authenticate_smtp, connect_imap_timeout, connect_smtp_timeout,
+};
 use bya_store::{Store, UidMap};
 use std::path::Path;
+use std::time::Duration;
+
+const SEND_IO_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Result of a successful SMTP send.
 #[derive(Clone, Debug)]
@@ -48,7 +53,7 @@ pub fn send_message(
             "account has no SMTP server configured".into(),
         ));
     };
-    let mut client = connect_smtp(smtp)?;
+    let mut client = connect_smtp_timeout(smtp, SEND_IO_TIMEOUT)?;
     client.ehlo("bya.local")?;
     if smtp.oauth.is_some() || !smtp.username.is_empty() {
         authenticate_smtp(&mut client, smtp, profile_dir)?;
@@ -122,7 +127,7 @@ fn append_to_imap(
     let Ok(_lock) = crate::sync::lock_account(profile_dir, &account.id) else {
         return;
     };
-    let Ok(mut client) = connect_imap(cfg) else {
+    let Ok(mut client) = connect_imap_timeout(cfg, SEND_IO_TIMEOUT) else {
         return;
     };
     if authenticate_imap(&mut client, cfg, profile_dir).is_err() {

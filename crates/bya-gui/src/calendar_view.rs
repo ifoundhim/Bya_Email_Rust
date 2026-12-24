@@ -338,11 +338,19 @@ impl ByaMailApp {
         } else {
             cv(ev.end)
         };
+        let start_day = start_naive.div_euclid(86400);
+        let end_day_exclusive = end_naive.div_euclid(86400);
+        let span_days = if ev.all_day {
+            (end_day_exclusive - start_day).max(1)
+        } else {
+            (end_day_exclusive - start_day).max(0)
+        };
         self.cal_form = CalForm {
             title: ev.summary.clone(),
-            date: format_ymd(start_naive.div_euclid(86400)),
+            date: format_ymd(start_day),
             start_time: format_hm(start_naive),
             end_time: format_hm(end_naive),
+            span_days,
             location: ev.location.clone(),
             description: ev.description.clone(),
             all_day: ev.all_day,
@@ -381,7 +389,8 @@ impl ByaMailApp {
                 .unwrap_or(naive)
         };
         let (start, end) = if f.all_day {
-            (day_ts, day_ts + 86400)
+            let days = f.span_days.max(1);
+            (day_ts, day_ts + days * 86400)
         } else {
             let Some(st) = parse_hm(&f.start_time) else {
                 self.cal_form.error = "Start time must be HH:MM.".into();
@@ -395,8 +404,9 @@ impl ByaMailApp {
                     self.cal_form.error = "End time must be HH:MM.".into();
                     return;
                 };
-                // An end at or before the start rolls over past midnight.
-                let mut e = day_ts + et;
+                // Preserve original multi-day span when editing; otherwise
+                // roll over past midnight if end <= start.
+                let mut e = day_ts + f.span_days.max(0) * 86400 + et;
                 if e <= start_naive {
                     e += 86400;
                 }
@@ -418,9 +428,17 @@ impl ByaMailApp {
             Some(format!("FREQ={}", f.freq))
         };
         let uid = f.editing_uid.clone().unwrap_or_else(|| {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static UID_SEQ: AtomicU64 = AtomicU64::new(0);
+            let seq = UID_SEQ.fetch_add(1, Ordering::Relaxed);
+            let ns = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos())
+                .unwrap_or(0);
             format!(
-                "bya-{}-{}",
+                "bya-{}-{:08x}-{seq}-{}",
                 start,
+                ns,
                 bya_calendar::slugify(&f.title)
             )
         });
@@ -1230,13 +1248,12 @@ impl ByaMailApp {
         const GUTTER: f32 = 64.0;
 
         if self.cal_scroll_pending.replace(false) {
-            // Start the day at 07:00, or an hour before "now" when later.
-            let now_h = (std::time::SystemTime::now()
+            // Start the day at 07:00, or two hours before local "now" when later.
+            let now_utc = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs() as i64)
-                .unwrap_or(0)
-                .rem_euclid(86400))
-                / 3600;
+                .unwrap_or(0);
+            let now_h = local_ts(now_utc).rem_euclid(86400) / 3600;
             let target = if days.contains(&today) && now_h - 2 > 7 {
                 (now_h - 2).min(16)
             } else {

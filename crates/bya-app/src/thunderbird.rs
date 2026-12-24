@@ -103,11 +103,12 @@ fn scan_pref_string(s: &str) -> Option<(String, &str)> {
     None
 }
 
-/// Parse `user_pref("key", value);` lines into a map. Tolerates
-/// comments, unknown value forms and malformed lines.
+/// Parse `user_pref("key", value);` lines into a map, skipping JS `//`
+/// line comments and `/* ... */` block comments.
 fn parse_prefs(text: &str) -> Prefs {
     let mut map = HashMap::new();
-    let mut rest = text;
+    let stripped = strip_js_comments(text);
+    let mut rest = stripped.as_str();
     while let Some(pos) = rest.find("user_pref(") {
         rest = &rest[pos + "user_pref(".len()..];
         let trimmed = rest.trim_start();
@@ -139,6 +140,45 @@ fn parse_prefs(text: &str) -> Prefs {
         }
     }
     map
+}
+
+fn strip_js_comments(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let b = text.as_bytes();
+    let mut i = 0;
+    let mut in_str: Option<u8> = None;
+    while i < b.len() {
+        if let Some(q) = in_str {
+            out.push(b[i] as char);
+            if b[i] == b'\\' && i + 1 < b.len() {
+                i += 1;
+                out.push(b[i] as char);
+            } else if b[i] == q {
+                in_str = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b[i] == b'"' || b[i] == b'\'' {
+            in_str = Some(b[i]);
+            out.push(b[i] as char);
+            i += 1;
+        } else if b[i] == b'/' && b.get(i + 1) == Some(&b'/') {
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+        } else if b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(b.len());
+        } else {
+            out.push(b[i] as char);
+            i += 1;
+        }
+    }
+    out
 }
 
 fn read_prefs(profile_dir: &Path) -> Prefs {
@@ -712,7 +752,15 @@ fn walk_mailboxes(
         if name.starts_with('.') || name.ends_with(".mozmsgs") {
             continue;
         }
-        if path.is_dir() {
+        // Skip symlinks to prevent escaping the Thunderbird profile or
+        // hitting infinite recursion on symlinked directory cycles.
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
             walk_mailboxes(&path, root, owner, out);
             continue;
         }
@@ -949,7 +997,7 @@ pub fn import_mail(
             }
         }
     }
-    marker.complete = true;
+    marker.complete = summary.errors.is_empty();
     let _ = save_marker(bya_profile, &marker);
     let mut folders: Vec<String> = folders.into_iter().collect();
     folders.sort();

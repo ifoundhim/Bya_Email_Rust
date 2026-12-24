@@ -225,23 +225,47 @@ impl ByaMailApp {
         let profile_dir = self.profile_dir.clone();
         thread::spawn(move || {
             let workers = accounts.len().min(6);
+            let ids: Vec<String> = accounts.iter().map(|a| a.id.clone()).collect();
             let queue = std::sync::Mutex::new(accounts.into_iter());
+            let completed = std::sync::Mutex::new(std::collections::HashSet::new());
             std::thread::scope(|scope| {
                 for _ in 0..workers {
                     let tx = tx.clone();
                     let profile_dir = profile_dir.clone();
                     let queue = &queue;
+                    let completed = &completed;
                     scope.spawn(move || loop {
-                        let next = queue.lock().unwrap().next();
+                        let next = queue
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .next();
                         let Some(account) = next else { break };
                         let health =
                             bya_app::health::check_account_health(&account, &profile_dir);
+                        completed
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(account.id.clone());
                         if tx.send((account.id.clone(), health)).is_err() {
                             break;
                         }
                     });
                 }
             });
+            // Ensure no account stays stuck in Checking if a worker panicked.
+            let done = completed.into_inner().unwrap_or_else(|e| e.into_inner());
+            for id in ids {
+                if !done.contains(&id) {
+                    let err = bya_app::health::CheckStatus::Failed("check failed".into());
+                    let _ = tx.send((
+                        id,
+                        bya_app::health::AccountHealth {
+                            incoming: err.clone(),
+                            outgoing: err,
+                        },
+                    ));
+                }
+            }
         });
         self.start_poll(cx);
     }
@@ -314,13 +338,10 @@ impl ByaMailApp {
             .as_ref()
             .and_then(|id| self.profile.accounts.iter().find(|a| &a.id == id))
             .cloned();
-        if existing.is_none()
-            && self
-                .profile
-                .accounts
-                .iter()
-                .any(|a| a.email.eq_ignore_ascii_case(&email))
-        {
+        if self.profile.accounts.iter().any(|a| {
+            a.email.eq_ignore_ascii_case(&email)
+                && existing.as_ref().is_none_or(|cur| cur.id != a.id)
+        }) {
             self.account_form.fail(
                 Some(FieldId::AcctEmail),
                 "This address is already set up. Edit it from the account list.",
@@ -451,6 +472,11 @@ impl ByaMailApp {
         };
         let is_new = existing.is_none();
         let sign_in = f.use_oauth && is_new;
+        if sign_in && self.pending.is_some() {
+            self.account_form
+                .fail(None, "Sync is running — wait for it to finish before signing in.");
+            return false;
+        }
         self.profile.upsert_account(acc);
         if let Err(e) = self.profile.save(&self.profile_dir) {
             self.account_form
@@ -460,7 +486,12 @@ impl ByaMailApp {
         if sign_in {
             // Reads the form, so before it is reset below.
             self.start_oauth_signin(cx);
+            if !self.account_form.error.is_empty() {
+                return false;
+            }
         }
+        self.restart_sync_timer(cx);
+        self.start_idle_watcher();
         self.set_status(if is_new {
             format!("Added {}", email)
         } else {
@@ -1026,6 +1057,11 @@ impl ByaMailApp {
 
     /// One-click Google / Microsoft account from the chooser.
     fn start_account_signin(&mut self, provider: OAuthProvider, cx: &mut Context<Self>) {
+        if self.pending.is_some() {
+            self.account_form
+                .fail(None, "Sync is running — wait a moment and try signing in again.");
+            return;
+        }
         self.account_form.error.clear();
         self.start_oauth_oneclick(provider, cx);
         if self.pending.is_some() && self.account_form.error.is_empty() {

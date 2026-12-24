@@ -192,7 +192,6 @@ fn provision_oauth_account(
     })?;
     let provider = oauth_cfg.provider;
     let (imap, pop3, smtp) = preset_servers(provider, &email, oauth_cfg);
-    store_tokens(profile_dir, [&imap, &pop3, &smtp], outcome)?;
     let sync_exclude_folders = match provider {
         OAuthProvider::Google if !setup.include_all_mail => vec![GMAIL_DEFAULT_EXCLUDE.to_string()],
         _ => Vec::new(),
@@ -202,23 +201,36 @@ fn provision_oauth_account(
         OAuthProvider::Microsoft => "outlook",
     };
     let mut profile = Profile::load(profile_dir);
-    let base_id = email
+    let raw_base = email
         .split('@')
         .next()
         .filter(|s| !s.is_empty())
         .unwrap_or(default_id);
+    let sanitized_base: String = raw_base
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let base_id = sanitized_base.trim_matches('-');
+    let base_id = if base_id.is_empty() { default_id } else { base_id };
     let mut acc = Account {
         id: unique_account_id(&profile, &email, base_id),
         name: non_empty(&setup.name).unwrap_or_else(|| email.clone()),
         email,
-        imap: Some(imap),
-        pop3: Some(pop3),
-        smtp: Some(smtp),
+        imap: Some(imap.clone()),
+        pop3: Some(pop3.clone()),
+        smtp: Some(smtp.clone()),
         signature: None,
         sync_exclude_folders,
     };
     acc.id = profile.upsert_account(acc.clone());
     profile.save(profile_dir)?;
+    store_tokens(profile_dir, [&imap, &pop3, &smtp], outcome)?;
     Ok(acc)
 }
 

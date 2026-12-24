@@ -104,33 +104,42 @@ impl App {
                 let mut s = String::new();
                 s.push_str(&format!(
                     "From: {}\nTo: {}\nDate: {}\nSubject: {}\n\n",
-                    m.from
-                        .iter()
-                        .map(|a| a.to_string())
-                        .collect::<Vec<_>>()
-                        .join(", "),
-                    m.to.iter()
-                        .map(|a| a.to_string())
-                        .collect::<Vec<_>>()
-                        .join(", "),
-                    m.date.map(bya_mime::format_date).unwrap_or_default(),
-                    m.subject
+                    sanitize_line(
+                        &m.from
+                            .iter()
+                            .map(|a| a.to_string())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                    sanitize_line(
+                        &m.to
+                            .iter()
+                            .map(|a| a.to_string())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                    sanitize_line(&m.date.map(bya_mime::format_date).unwrap_or_default()),
+                    sanitize_line(&m.subject)
                 ));
-                s.push_str(&m.text_body);
+                s.push_str(&sanitize_body(&m.text_body));
                 if !m.attachments.is_empty() {
                     s.push_str("\n\n-- Attachments --\n");
                     for a in &m.attachments {
                         s.push_str(&format!(
                             "  {} ({}, {} bytes)\n",
-                            a.filename.as_deref().unwrap_or("(unnamed)"),
-                            a.content_type,
+                            sanitize_line(a.filename.as_deref().unwrap_or("(unnamed)")),
+                            sanitize_line(&a.content_type),
                             a.size()
                         ));
                     }
                 }
                 // Opening marks seen (Thunderbird message pane behaviour).
-                if m.flags.is_unread() && store.toggle_flags(&m.folder, &m.id, Flags::SEEN).is_ok()
-                {
+                if m.flags.is_unread() && store.add_flags(&m.folder, &m.id, Flags::SEEN).is_ok() {
+                    if let Some(meta_slot) = self.metas.get_mut(self.msg_idx) {
+                        if meta_slot.id == m.id {
+                            meta_slot.flags.insert(Flags::SEEN);
+                        }
+                    }
                     if let Some(pos) = self.folders.iter().position(|f| f == &m.folder) {
                         if let Some(c) = self.unread_counts.get_mut(pos) {
                             *c = c.saturating_sub(1);
@@ -170,20 +179,38 @@ impl App {
         };
         match what {
             "seen" => {
-                let _ = store.toggle_flags(&meta.folder, &meta.id, Flags::SEEN);
+                if let Err(e) = store.toggle_flags(&meta.folder, &meta.id, Flags::SEEN) {
+                    self.status = format!("error updating read flag: {}", e);
+                }
             }
             "flag" => {
-                let _ = store.toggle_flags(&meta.folder, &meta.id, Flags::FLAGGED);
+                if let Err(e) = store.toggle_flags(&meta.folder, &meta.id, Flags::FLAGGED) {
+                    self.status = format!("error updating star flag: {}", e);
+                }
             }
             "delete" => {
-                let _ = store.delete_message(&meta.folder, &meta.id);
-                self.status = format!("moved {} to Trash", short_id(&meta.id));
+                let is_trash = special_folder(&meta.folder) == Some(SpecialFolder::Trash);
+                match store.delete_message(&meta.folder, &meta.id) {
+                    Ok(()) => {
+                        self.status = if is_trash {
+                            format!("permanently deleted {}", short_id(&meta.id))
+                        } else {
+                            format!("moved {} to Trash", short_id(&meta.id))
+                        };
+                    }
+                    Err(e) => self.status = format!("error deleting message: {}", e),
+                }
             }
             "archive" => {
                 let archive = scoped_sibling(&meta.folder, FOLDER_ARCHIVE);
-                if store.folder_exists(&archive) || store.create_folder(&archive).is_ok() {
-                    let _ = store.move_message(&meta.folder, &meta.id, &archive);
-                    self.status = format!("archived {}", short_id(&meta.id));
+                let ensure = if store.folder_exists(&archive) {
+                    Ok(())
+                } else {
+                    store.create_folder(&archive)
+                };
+                match ensure.and_then(|()| store.move_message(&meta.folder, &meta.id, &archive)) {
+                    Ok(_) => self.status = format!("archived {}", short_id(&meta.id)),
+                    Err(e) => self.status = format!("error archiving message: {}", e),
                 }
             }
             _ => {}
@@ -192,8 +219,23 @@ impl App {
     }
 }
 
-fn short_id(id: &str) -> &str {
-    &id[..id.len().min(12)]
+/// Strip ANSI/OSC/C0/C1/DEL control characters from single-line untrusted
+/// text so emails cannot inject terminal escape sequences.
+fn sanitize_line(s: &str) -> String {
+    s.chars()
+        .filter(|c| !matches!(*c, '\u{00}'..='\u{1f}' | '\u{7f}'..='\u{9f}'))
+        .collect()
+}
+
+/// Like [`sanitize_line`], preserving `\n` for multi-line message bodies.
+fn sanitize_body(s: &str) -> String {
+    s.chars()
+        .filter(|c| *c == '\n' || !matches!(*c, '\u{00}'..='\u{1f}' | '\u{7f}'..='\u{9f}'))
+        .collect()
+}
+
+fn short_id(id: &str) -> String {
+    id.chars().take(12).collect()
 }
 
 fn truncate(s: &str, max: usize) -> String {
@@ -274,9 +316,9 @@ fn render(app: &mut App, store: &Store) -> String {
             .map(|f| {
                 let unread = app.unread_counts.get(row).copied().unwrap_or(0);
                 let label = if row == app.folder_idx {
-                    format!("> {}", f)
+                    format!("> {}", sanitize_line(f))
                 } else {
-                    format!("  {}", f)
+                    format!("  {}", sanitize_line(f))
                 };
                 let label = format!("{} ({})", label, unread);
                 if row == app.folder_idx {
@@ -303,8 +345,8 @@ fn render(app: &mut App, store: &Store) -> String {
                     "{} {} {} {}",
                     flag,
                     date_label(m.date.or(m.internal_date)),
-                    truncate(m.sender_label(), 14),
-                    truncate(&m.subject, 20)
+                    truncate(&sanitize_line(m.sender_label()), 14),
+                    truncate(&sanitize_line(&m.subject), 20)
                 );
                 if row == app.msg_idx && app.focus == 1 {
                     format!("\x1b[7m{}\x1b[0m", pad(&label, msg_w))
@@ -322,9 +364,9 @@ fn render(app: &mut App, store: &Store) -> String {
 
     // Status line
     let status = if let Some(input) = &app.search_input {
-        format!("/{}▌  (Enter=search, Esc=cancel)", input)
+        format!("/{}▌  (Enter=search, Esc=cancel)", sanitize_line(input))
     } else if !app.status.is_empty() {
-        app.status.clone()
+        sanitize_line(&app.status)
     } else {
         "j/k move · Tab pane · Space read · f flag · d delete · a archive · / search · q quit"
             .to_string()
@@ -376,78 +418,112 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
     out
 }
 
+struct TermGuard;
+
+impl Drop for TermGuard {
+    fn drop(&mut self) {
+        let mut stdout = io::stdout();
+        let _ = execute!(stdout, cursor::Show, LeaveAlternateScreen);
+        let _ = terminal::disable_raw_mode();
+    }
+}
+
 pub fn run(store: &Store, initial_folder: Option<&str>) -> io::Result<()> {
     let mut stdout = io::stdout();
     terminal::enable_raw_mode()?;
+    let _guard = TermGuard;
     execute!(stdout, EnterAlternateScreen, cursor::Hide)?;
     let mut app = App::new(store, initial_folder);
-    let result = (|| -> io::Result<()> {
-        loop {
-            let frame = render(&mut app, store);
-            stdout.write_all(frame.as_bytes())?;
-            stdout.flush()?;
-            let Event::Key(key) = event::read()? else {
-                continue;
-            };
-            if key.kind != KeyEventKind::Press {
-                continue;
-            }
-            if let Some(input) = app.search_input.as_mut() {
-                match key.code {
-                    KeyCode::Esc => {
-                        app.search_input = None;
-                    }
-                    KeyCode::Enter => {
-                        let q = input.clone();
-                        app.query = SearchQuery::parse(&q);
-                        app.search_input = None;
-                        app.msg_idx = 0;
-                        app.reload(store);
-                    }
-                    KeyCode::Backspace => {
-                        input.pop();
-                    }
-                    KeyCode::Char(c) => {
-                        input.push(c);
-                    }
-                    _ => {}
-                }
-                continue;
-            }
+    let mut confirm_trash_id: Option<String> = None;
+    loop {
+        let frame = render(&mut app, store);
+        stdout.write_all(frame.as_bytes())?;
+        stdout.flush()?;
+        let Event::Key(key) = event::read()? else {
+            continue;
+        };
+        if key.kind != KeyEventKind::Press {
+            continue;
+        }
+        if let Some(input) = app.search_input.as_mut() {
             match key.code {
-                KeyCode::Char('q') => break,
-                KeyCode::Char('j') | KeyCode::Down => app.move_down(store),
-                KeyCode::Char('k') | KeyCode::Up => {
-                    let was = app.focus;
-                    app.move_up();
-                    if was == 0 {
-                        app.msg_idx = 0;
-                        app.reload(store);
-                    }
-                }
-                KeyCode::Tab | KeyCode::BackTab => {
-                    app.focus = 1 - app.focus;
-                }
-                KeyCode::Char(' ') => app.act(store, "seen"),
-                KeyCode::Char('f') => app.act(store, "flag"),
-                KeyCode::Char('d') => app.act(store, "delete"),
-                KeyCode::Char('a') => app.act(store, "archive"),
-                KeyCode::Char('/') => {
-                    app.search_input = Some(String::new());
-                }
                 KeyCode::Esc => {
-                    app.query = SearchQuery::default();
-                    app.reload(store);
+                    app.search_input = None;
                 }
                 KeyCode::Enter => {
-                    app.focus = 1;
+                    let q = input.clone();
+                    app.query = SearchQuery::parse(&q);
+                    app.search_input = None;
+                    app.msg_idx = 0;
+                    app.reload(store);
+                }
+                KeyCode::Backspace => {
+                    input.pop();
+                }
+                KeyCode::Char(c) => {
+                    input.push(c);
                 }
                 _ => {}
             }
+            continue;
         }
-        Ok(())
-    })();
-    let _ = execute!(stdout, cursor::Show, LeaveAlternateScreen);
-    let _ = terminal::disable_raw_mode();
-    result
+        if let Some(pending_id) = confirm_trash_id.take() {
+            match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Char('d') => {
+                    if app.current_meta().is_some_and(|m| m.id == pending_id) {
+                        app.act(store, "delete");
+                    } else {
+                        app.status = "delete cancelled (selection changed)".to_string();
+                    }
+                }
+                _ => {
+                    app.status = "delete cancelled".to_string();
+                }
+            }
+            continue;
+        }
+        match key.code {
+            KeyCode::Char('q') => break,
+            KeyCode::Char('j') | KeyCode::Down => app.move_down(store),
+            KeyCode::Char('k') | KeyCode::Up => {
+                let was = app.focus;
+                app.move_up();
+                if was == 0 {
+                    app.msg_idx = 0;
+                    app.reload(store);
+                }
+            }
+            KeyCode::Tab | KeyCode::BackTab => {
+                app.focus = 1 - app.focus;
+            }
+            KeyCode::Char(' ') => app.act(store, "seen"),
+            KeyCode::Char('f') => app.act(store, "flag"),
+            KeyCode::Char('d') => {
+                if let Some(meta) = app.current_meta() {
+                    if special_folder(&meta.folder) == Some(SpecialFolder::Trash) {
+                        confirm_trash_id = Some(meta.id.clone());
+                        app.status = format!(
+                            "Permanently delete {}? Press y/d to confirm, any other key to cancel",
+                            short_id(&meta.id)
+                        );
+                    } else {
+                        app.act(store, "delete");
+                    }
+                }
+            }
+            KeyCode::Char('a') => app.act(store, "archive"),
+            KeyCode::Char('/') => {
+                app.search_input = Some(String::new());
+            }
+            KeyCode::Esc => {
+                app.query = SearchQuery::default();
+                app.reload(store);
+            }
+            KeyCode::Enter => {
+                app.focus = 1;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
