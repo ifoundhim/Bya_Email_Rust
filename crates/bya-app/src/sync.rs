@@ -210,7 +210,13 @@ pub fn sync_accounts(
 ) -> AppResult<SyncTotals> {
     let junk_filter = SpamFilter::load(profile_dir);
     let whitelist = AddressBook::load(profile_dir);
-    let junk = junk_filter_enabled(profile_dir).then_some((&junk_filter, &whitelist));
+    let blocked = bya_core::JunkSenders::load(profile_dir);
+    let vip = bya_core::VipSet::load(profile_dir);
+    let junk = Junk {
+        filter: junk_filter_enabled(profile_dir).then_some((&junk_filter, &whitelist)),
+        blocked: &blocked,
+        vip: &vip,
+    };
     let rules = bya_core::filters::load_filters(profile_dir);
     let mut totals = SyncTotals::default();
     let mut errors: Vec<(String, String)> = Vec::new();
@@ -411,7 +417,15 @@ fn require_password(cfg: &ServerConfig, kind: &str, acct: &str) -> AppResult<()>
     )))
 }
 
-type Junk<'a> = Option<(&'a SpamFilter, &'a AddressBook)>;
+#[derive(Clone, Copy)]
+struct Junk<'a> {
+    /// Adaptive Bayesian filter + address-book whitelist; `None` when the
+    /// junk-filter toggle is off. The explicit sender list still applies.
+    filter: Option<(&'a SpamFilter, &'a AddressBook)>,
+    blocked: &'a bya_core::JunkSenders,
+    /// VIP correspondents: never filed into Junk automatically.
+    vip: &'a bya_core::VipSet,
+}
 
 /// True for folders that should trigger "new mail" highlights (excludes
 /// Junk, Trash, Sent, Drafts, Outbox and Archive, matching Thunderbird).
@@ -457,7 +471,9 @@ fn process_new_message(
     let mut final_folder = folder.to_string();
     let mut final_flags = initial_flags;
     if special_folder(folder) == Some(SpecialFolder::Inbox) {
-        if let Ok((plan, dest)) = store.apply_filters(rules, Some(account), folder, key, false) {
+        if let Ok((plan, dest)) =
+            store.apply_filters(rules, Some(account), folder, key, false, junk.vip)
+        {
             if !plan.is_empty() {
                 counts.filtered += 1;
             }
@@ -465,14 +481,15 @@ fn process_new_message(
             final_folder = dest;
         }
         if final_folder.eq_ignore_ascii_case(folder) {
-            if let Some((filter, whitelist)) = junk {
-                if store
-                    .classify_new_message(filter, whitelist, folder, key)
-                    .unwrap_or(false)
-                {
-                    counts.junk += 1;
-                    return;
-                }
+            let filter = junk.filter.map(|(f, _)| f);
+            let empty = AddressBook::default();
+            let whitelist = junk.filter.map(|(_, w)| w).unwrap_or(&empty);
+            if store
+                .classify_new_message(filter, whitelist, junk.blocked, junk.vip, folder, key)
+                .unwrap_or(false)
+            {
+                counts.junk += 1;
+                return;
             }
         }
     }

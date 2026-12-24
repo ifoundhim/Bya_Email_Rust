@@ -1261,21 +1261,31 @@ impl Store {
     }
 
     /// Classify a just-stored Inbox message with the junk filter:
-    /// whitelisted senders and untrained/low scores stay put; spam is
-    /// moved to the Junk folder. Returns true when filed as junk.
-    /// Classification never trains the filter.
+    /// VIP senders are never junked; senders on the explicit `blocked`
+    /// list always go to Junk; otherwise whitelisted senders and
+    /// untrained/low Bayesian scores stay put. Returns true when filed
+    /// as junk. Classification never trains the filter.
     pub fn classify_new_message(
         &self,
-        filter: &SpamFilter,
+        filter: Option<&SpamFilter>,
         whitelist: &AddressBook,
+        blocked: &bya_core::JunkSenders,
+        vip: &bya_core::VipSet,
         folder: &str,
         id: &str,
     ) -> StoreResult<bool> {
-        if special_folder(folder) != Some(SpecialFolder::Inbox) || !filter.is_trained() {
+        if special_folder(folder) != Some(SpecialFolder::Inbox) {
             return Ok(false);
         }
         let msg = self.read_message(folder, id)?;
-        if sender_whitelisted(&msg, whitelist) || !filter.is_junk(&msg) {
+        if vip.is_vip(&msg) {
+            return Ok(false);
+        }
+        let explicit = blocked.is_blocked(&msg);
+        let bayes = filter.is_some_and(|f| {
+            f.is_trained() && !sender_whitelisted(&msg, whitelist) && f.is_junk(&msg)
+        });
+        if !explicit && !bayes {
             return Ok(false);
         }
         let junk = scoped_sibling(folder, FOLDER_JUNK);
@@ -1299,18 +1309,24 @@ impl Store {
         folder: &str,
         id: &str,
         dry_run: bool,
+        vip: &bya_core::VipSet,
     ) -> StoreResult<(filters::FilterPlan, String)> {
         if !rules.iter().any(|r| r.enabled && r.applies_to(account)) {
             return Ok((filters::FilterPlan::default(), folder.to_string()));
         }
         let msg = self.read_message(folder, id)?;
-        let plan = filters::evaluate(rules, account, &msg);
-        let dest = match &plan.dest {
+        let mut plan = filters::evaluate(rules, account, &msg);
+        let mut dest = match &plan.dest {
             None => folder.to_string(),
             Some(filters::FilterDest::Folder(f)) => scoped_sibling(folder, f),
             Some(filters::FilterDest::Junk) => scoped_sibling(folder, FOLDER_JUNK),
             Some(filters::FilterDest::Trash) => scoped_sibling(folder, FOLDER_TRASH),
         };
+        // VIP correspondents are never filed into Spam, even by a rule.
+        if special_folder(&dest) == Some(SpecialFolder::Junk) && vip.is_vip(&msg) {
+            plan.dest = None;
+            dest = folder.to_string();
+        }
         if dry_run || plan.is_empty() {
             return Ok((plan, dest));
         }
@@ -1343,10 +1359,11 @@ impl Store {
         account: Option<&str>,
         folder: &str,
         dry_run: bool,
+        vip: &bya_core::VipSet,
     ) -> StoreResult<Vec<(String, String, filters::FilterPlan, String)>> {
         let mut out = Vec::new();
         for m in self.list_messages(folder)? {
-            let (plan, dest) = self.apply_filters(rules, account, folder, &m.id, dry_run)?;
+            let (plan, dest) = self.apply_filters(rules, account, folder, &m.id, dry_run, vip)?;
             if !plan.is_empty() {
                 out.push((m.id, m.subject, plan, dest));
             }
@@ -1355,7 +1372,9 @@ impl Store {
     }
 
     /// Manual training marks (Thunderbird "Mark as Junk/Not Junk"):
-    /// move the message and train the profile filter from it.
+    /// move the message, train the profile filter from it, and remember
+    /// its sender on the explicit junk list (removed again by Not Junk)
+    /// so future mail from that correspondent always lands in Junk.
     /// Returns the updated `(ham_msgs, spam_msgs)` training counts.
     pub fn mark_junk(&self, profile_dir: &Path, folder: &str, id: &str) -> StoreResult<(u32, u32)> {
         let msg = self.read_message(folder, id)?;
@@ -1367,6 +1386,9 @@ impl Store {
         let mut filter = SpamFilter::load(profile_dir);
         filter.train_spam(&msg);
         filter.save(profile_dir)?;
+        let mut blocked = bya_core::JunkSenders::load(profile_dir);
+        blocked.block_message(&msg);
+        blocked.save(profile_dir)?;
         Ok((filter.ham_msgs, filter.spam_msgs))
     }
 
@@ -1385,6 +1407,9 @@ impl Store {
         let mut filter = SpamFilter::load(profile_dir);
         filter.train_ham(&msg);
         filter.save(profile_dir)?;
+        let mut blocked = bya_core::JunkSenders::load(profile_dir);
+        blocked.unblock_message(&msg);
+        blocked.save(profile_dir)?;
         Ok((filter.ham_msgs, filter.spam_msgs))
     }
 
@@ -1932,7 +1957,9 @@ mod tests {
             conditions: vec![filters::parse_condition("subject contains invoice").unwrap()],
             actions: vec![filters::parse_action("tag receipts").unwrap()],
         }];
-        let (plan, dest) = s.apply_filters(&rules, None, "Inbox", &a, false).unwrap();
+        let (plan, dest) = s
+            .apply_filters(&rules, None, "Inbox", &a, false, &VipSet::default())
+            .unwrap();
         assert_eq!(plan.add_tags, vec!["receipts"]);
         assert_eq!(dest, "Inbox");
         assert_eq!(s.tags_of(&a), vec!["receipts"]);
@@ -2001,7 +2028,7 @@ mod tests {
         }];
         // Dry run changes nothing.
         let hits = s
-            .run_filters_on_folder(&rules, None, "Inbox", true)
+            .run_filters_on_folder(&rules, None, "Inbox", true, &VipSet::default())
             .unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].3, "Lists/News");
@@ -2010,12 +2037,12 @@ mod tests {
         let mut scoped = rules.clone();
         scoped[0].accounts = vec!["work".into()];
         let (p, f) = s
-            .apply_filters(&scoped, Some("home"), "Inbox", &a, false)
+            .apply_filters(&scoped, Some("home"), "Inbox", &a, false, &VipSet::default())
             .unwrap();
         assert!(p.is_empty() && f == "Inbox");
         // Real run: moved, marked read, untouched message stays.
         let hits = s
-            .run_filters_on_folder(&rules, Some("home"), "Inbox", false)
+            .run_filters_on_folder(&rules, Some("home"), "Inbox", false, &VipSet::default())
             .unwrap();
         assert_eq!(hits.len(), 1);
         let moved = s.list_messages("Lists/News").unwrap();
@@ -2284,6 +2311,120 @@ mod tests {
         for bad in ["", "A//B", "A/../B", "/A", "A/", "A\\B"] {
             assert!(s.create_folder(bad).is_err(), "{bad:?} must be rejected");
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn junk_marks_move_and_auto_file_future_sender_mail() {
+        let root = temp_root("junksender");
+        let s = Store::new(&root);
+        s.init().unwrap();
+        let first = s
+            .add_message("Inbox", &raw("first", "notifications@github.com"), Flags::default())
+            .unwrap();
+        s.mark_junk(&root, "Inbox", &first).unwrap();
+        assert!(s.list_messages("Inbox").unwrap().is_empty());
+        assert_eq!(s.list_messages("Junk").unwrap().len(), 1);
+        assert!(bya_core::JunkSenders::load(&root).contains("notifications@github.com"));
+
+        // A future message from the same sender is filed to Junk even
+        // with an untrained Bayesian filter and an address-book entry.
+        let mut ab = AddressBook::default();
+        ab.upsert(bya_core::Contact {
+            name: "GitHub".into(),
+            emails: vec!["notifications@github.com".into()],
+            ..Default::default()
+        });
+        let blocked = bya_core::JunkSenders::load(&root);
+        let second = s
+            .add_message("Inbox", &raw("second", "notifications@github.com"), Flags::default())
+            .unwrap();
+        assert!(s
+            .classify_new_message(
+                Some(&SpamFilter::load(&root)),
+                &ab,
+                &blocked,
+                &VipSet::default(),
+                "Inbox",
+                &second,
+            )
+            .unwrap());
+        assert!(s.list_messages("Inbox").unwrap().is_empty());
+        assert_eq!(s.list_messages("Junk").unwrap().len(), 2);
+
+        // Not Junk removes the sender from the list again.
+        s.mark_not_junk(&root, "Junk", &second).unwrap();
+        assert!(!bya_core::JunkSenders::load(&root).contains("notifications@github.com"));
+        let third = s
+            .add_message("Inbox", &raw("third", "notifications@github.com"), Flags::default())
+            .unwrap();
+        assert!(!s
+            .classify_new_message(
+                Some(&SpamFilter::load(&root)),
+                &ab,
+                &bya_core::JunkSenders::load(&root),
+                &VipSet::default(),
+                "Inbox",
+                &third,
+            )
+            .unwrap());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn vip_sender_is_protected_from_junk_classification_and_filters() {
+        let root = temp_root("vipjunk");
+        let s = Store::new(&root);
+        s.init().unwrap();
+        let id = s
+            .add_message("Inbox", &raw("free casino winner", "boss@company.com"), Flags::default())
+            .unwrap();
+        // VIP wins over an explicit junk-sender block and a trained filter.
+        let mut vip = VipSet::default();
+        assert!(vip.add("boss@company.com", "#f2b705"));
+        let mut blocked = bya_core::JunkSenders::default();
+        blocked.add("boss@company.com");
+        let filter = SpamFilter {
+            ham_msgs: 100,
+            spam_msgs: 100,
+            ..Default::default()
+        };
+        assert!(!s
+            .classify_new_message(
+                Some(&filter),
+                &AddressBook::default(),
+                &blocked,
+                &vip,
+                "Inbox",
+                &id,
+            )
+            .unwrap());
+        assert_eq!(s.list_messages("Inbox").unwrap().len(), 1);
+
+        // A filter "junk" action must not file a VIP into Spam either.
+        let rules = vec![filters::FilterRule {
+            name: "junk all".into(),
+            enabled: true,
+            accounts: vec![],
+            match_any: false,
+            conditions: vec![filters::parse_condition("all messages").unwrap()],
+            actions: vec![filters::parse_action("junk").unwrap()],
+        }];
+        let (plan, dest) = s
+            .apply_filters(&rules, None, "Inbox", &id, false, &vip)
+            .unwrap();
+        assert!(plan.dest.is_none());
+        assert_eq!(dest, "Inbox");
+        assert_eq!(s.list_messages("Inbox").unwrap().len(), 1);
+        assert!(s.list_messages("Junk").unwrap().is_empty());
+
+        // Without VIP the same filter files it into Junk.
+        let (plan, dest) = s
+            .apply_filters(&rules, None, "Inbox", &id, false, &VipSet::default())
+            .unwrap();
+        assert!(plan.dest.is_some());
+        assert_eq!(dest, "Junk");
+        assert_eq!(s.list_messages("Junk").unwrap().len(), 1);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

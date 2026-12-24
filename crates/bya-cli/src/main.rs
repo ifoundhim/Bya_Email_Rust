@@ -1544,9 +1544,10 @@ fn filter_cmd(ctx: &Ctx, args: &Args) -> CliResult<()> {
                     .filter(|id| id != LOCAL_FOLDERS_ACCOUNT_ID)
             });
             let dry = args.has("dry-run");
+            let vip = bya_core::VipSet::load(&ctx.profile_dir);
             let hits = ctx
                 .store
-                .run_filters_on_folder(&rules, account.as_deref(), &folder, dry)?;
+                .run_filters_on_folder(&rules, account.as_deref(), &folder, dry, &vip)?;
             if ctx.json {
                 let v: Vec<_> = hits
                     .iter()

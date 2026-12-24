@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>An ultra-lightweight, fast email client written in Rust.</strong><br>
-  Native three-pane desktop app on GPUI · no webview · plain Maildir ·
+  Native three-pane desktop app on GPUI · native WKWebView for HTML mail on macOS · plain Maildir ·
   Thunderbird import · CLI + TUI included.
 </p>
 
@@ -167,7 +167,7 @@ The app icon is original artwork defined in
 master: `packaging/brand/bya-mail-1024.png`). Regenerate the platform icon
 assets with `packaging/macos/generate-icons.py`.
 
-Thunderbird-style three-pane mail window (GPUI, no webview).
+Thunderbird-style three-pane mail window (GPUI; HTML mail uses a native WKWebView on macOS).
 
 The GUI is built with [GPUI Kit](https://github.com/longbridge/gpui-kit)
 (`gpui-kit` 1.x: GPUI + styled components + Lucide icons, one dependency):
@@ -182,11 +182,12 @@ persisted in `settings.json`; Light uses soft daylight tones, Dark uses night to
 - Left folder pane with unread-count badges; centre message list with
   sender avatars (unread bold + dot, flag marker, attachment `@`);
   right reading pane (selectable — drag to select, Cmd+C copies; URLs
-  highlighted): the `text/html` part rendered sanitized when present
-  (remote images blocked until requested, `cid:` images inlined) and
-  plain text unchanged for plain-only mail, with a "View as plain text"
-  toggle; full headers, attachment cards (Save…), and collapsible HTML
-  source.
+  highlighted): the `text/html` part rendered as a full styled page in an
+  embedded, offline WKWebView on macOS (sanitized, CSS preserved,
+  remote images blocked until requested and only served from the app's
+  cache, `cid:` images inlined; GPUI fallback elsewhere) and plain text
+  unchanged for plain-only mail, with a "View as plain text" toggle;
+  full headers, attachment cards (Save…), and collapsible HTML source.
 - Compose dialog: From picker, To/Cc/Bcc, attachments via file picker,
   Send / Save Draft / Send Later, Ctrl+Enter (or Cmd+Enter) to send.
 - Account Settings dialog (add/remove accounts, same env-var password
@@ -263,6 +264,8 @@ $BYA_HOME/
   addressbook.json   local contacts
   templates.json     compose templates (CLI `template` commands)
   spam.json          junk-filter training counts (tokens)
+  junk-senders.json  explicit blocked sender addresses (Mark as Junk)
+  vip-senders.json   VIP correspondents: sender email + highlight color (never auto-junked)
   tags.json          tag definitions: name, color, IMAP keyword (default: Thunderbird's five)
   gloda.sqlite3      full-text search index (rebuilt/reconciled on search)
   thunderbird-import.json          resumable Thunderbird local-mail import marker

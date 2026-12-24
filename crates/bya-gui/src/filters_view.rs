@@ -624,10 +624,16 @@ impl ByaMailApp {
         }
         let folder = self.selected_folder.clone();
         let store = self.store.clone();
+        let vip = bya_core::VipSet::load(&self.profile_dir);
         let (tx, rx) = channel::<PendingResult>();
         thread::spawn(move || {
-            let text = match store.run_filters_on_folder(&rules, account.as_deref(), &folder, false)
-            {
+            let text = match store.run_filters_on_folder(
+                &rules,
+                account.as_deref(),
+                &folder,
+                false,
+                &vip,
+            ) {
                 Ok(hits) => {
                     let moved = hits
                         .iter()

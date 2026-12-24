@@ -110,6 +110,64 @@ impl SpamFilter {
     }
 }
 
+/// Explicit per-sender junk list (`<profile>/junk-senders.json`):
+/// marking a message as Junk adds its From addresses here, so every
+/// future message from that correspondent is filed directly into Junk
+/// even before the Bayesian filter has enough training (and regardless
+/// of the adaptive-filter toggle). Marking Not Junk removes them again.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct JunkSenders {
+    #[serde(default)]
+    pub senders: Vec<String>,
+}
+
+impl JunkSenders {
+    pub fn load(dir: &Path) -> Self {
+        match std::fs::read(dir.join("junk-senders.json")) {
+            Ok(b) => serde_json::from_slice(&b).unwrap_or_default(),
+            Err(_) => Self::default(),
+        }
+    }
+    pub fn save(&self, dir: &Path) -> std::io::Result<()> {
+        std::fs::create_dir_all(dir)?;
+        write_atomic(
+            &dir.join("junk-senders.json"),
+            &serde_json::to_vec_pretty(self).unwrap(),
+        )
+    }
+    fn normalize(email: &str) -> String {
+        email.trim().to_ascii_lowercase()
+    }
+    pub fn contains(&self, email: &str) -> bool {
+        let e = Self::normalize(email);
+        !e.is_empty() && self.senders.iter().any(|s| s == &e)
+    }
+    pub fn add(&mut self, email: &str) {
+        let e = Self::normalize(email);
+        if e.contains('@') && !self.senders.iter().any(|s| s == &e) {
+            self.senders.push(e);
+        }
+    }
+    pub fn remove(&mut self, email: &str) {
+        let e = Self::normalize(email);
+        self.senders.retain(|s| s != &e);
+    }
+    /// True when any From address of `msg` is on the explicit list.
+    pub fn is_blocked(&self, msg: &Message) -> bool {
+        msg.from.iter().any(|a| self.contains(&a.email))
+    }
+    pub fn block_message(&mut self, msg: &Message) {
+        for a in &msg.from {
+            self.add(&a.email);
+        }
+    }
+    pub fn unblock_message(&mut self, msg: &Message) {
+        for a in &msg.from {
+            self.remove(&a.email);
+        }
+    }
+}
+
 /// Whether the profile's junk filter is enabled. The flag lives in
 /// `settings.json` (`junk_filter_enabled`, written by the GUI);
 /// absent/unreadable means enabled, matching Thunderbird's default.
@@ -320,5 +378,28 @@ mod tests {
     fn enabled_defaults_true_without_settings_file() {
         let dir = std::env::temp_dir().join("bya-spam-test-none");
         assert!(junk_filter_enabled(&dir));
+    }
+
+    #[test]
+    fn junk_senders_persist_and_match_case_insensitively() {
+        let dir = std::env::temp_dir().join("bya-spam-test-senders");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut js = JunkSenders::default();
+        let m = Message {
+            from: vec![MailAddress::named("GitHub", "Notifications@GitHub.com")],
+            ..Default::default()
+        };
+        assert!(!js.is_blocked(&m));
+        js.block_message(&m);
+        js.block_message(&m);
+        assert_eq!(js.senders, vec!["notifications@github.com".to_string()]);
+        assert!(js.is_blocked(&m));
+        js.save(&dir).unwrap();
+        let loaded = JunkSenders::load(&dir);
+        assert!(loaded.is_blocked(&m));
+        let mut js = loaded;
+        js.unblock_message(&m);
+        assert!(!js.is_blocked(&m));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

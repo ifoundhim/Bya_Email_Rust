@@ -19,8 +19,10 @@ pub mod filters;
 pub mod spam;
 pub mod tags;
 pub mod threads;
-pub use spam::{junk_filter_enabled, sender_whitelisted, SpamFilter};
+pub mod vip;
+pub use spam::{junk_filter_enabled, sender_whitelisted, JunkSenders, SpamFilter};
 pub use tags::{TagDef, TagSet};
+pub use vip::{VipSender, VipSet, DEFAULT_VIP_COLOR};
 
 // ---------------------------------------------------------------- dates
 

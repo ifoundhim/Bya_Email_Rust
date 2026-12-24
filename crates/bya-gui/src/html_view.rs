@@ -161,6 +161,347 @@ pub fn display_html(html: &str, inline: &InlineImages) -> String {
     out
 }
 
+/// CSS injected before the sender's own styles for the WebKit renderer.
+const WEB_BASE_CSS: &str = "\
+html { -webkit-text-size-adjust: 100%; }
+body { margin: 0; padding: 0; background-color: #ffffff; color: #111111; }
+img { max-width: 100%; height: auto; }
+";
+
+/// Content-Security-Policy for the embedded renderer: no script, no
+/// network requests (images/styles/fonts must be inlined as `data:`),
+/// no frames, forms or base URL changes.
+const WEB_CSP: &str = "default-src 'none'; script-src 'none'; img-src data:; style-src 'unsafe-inline'; font-src data:; media-src data:; connect-src 'none'; frame-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'";
+
+fn safe_ctype(ctype: &str) -> &'static str {
+    match ctype.trim().to_ascii_lowercase().as_str() {
+        "image/png" => "image/png",
+        "image/jpeg" | "image/jpg" => "image/jpeg",
+        "image/gif" => "image/gif",
+        "image/webp" => "image/webp",
+        "image/bmp" => "image/bmp",
+        _ => "image/png",
+    }
+}
+
+fn data_url(ctype: &str, data: &[u8]) -> String {
+    format!(
+        "data:{};base64,{}",
+        safe_ctype(ctype),
+        bya_mime::b64_encode(data).replace(['\r', '\n'], "")
+    )
+}
+
+/// Resolve a `src` (cid:, data: or a fetched remote URL) to a data URL.
+fn resolved_image_url(src: &str, images: &InlineImages) -> Option<String> {
+    let src = decode_entities(src.trim());
+    let src = src.trim();
+    if let Some(cid) = src
+        .strip_prefix("cid:")
+        .or_else(|| src.strip_prefix("CID:"))
+    {
+        let cid = cid.trim_matches(['<', '>']);
+        if let Some((ctype, data)) = images.get(cid) {
+            return Some(data_url(ctype, data));
+        }
+    } else if src.starts_with("data:image/") {
+        return Some(src.to_string());
+    } else if let Some((ctype, data)) = remote_url(src).and_then(|u| images.get(&u)) {
+        return Some(data_url(ctype, data));
+    }
+    None
+}
+
+fn find_ci(hay: &str, needle: &[u8]) -> Option<usize> {
+    hay.as_bytes()
+        .windows(needle.len())
+        .position(|w| w.eq_ignore_ascii_case(needle))
+}
+
+/// Inline fetched images referenced by CSS `url(...)` (backgrounds, buttons).
+fn rewrite_css_urls(css: &str, inline: &InlineImages) -> String {
+    let mut out = String::with_capacity(css.len());
+    let mut rest = css;
+    while let Some(pos) = find_ci(rest, b"url(") {
+        out.push_str(&rest[..pos + 4]);
+        let after = &rest[pos + 4..];
+        let Some(close) = after.find(')') else {
+            out.push_str(after);
+            return out;
+        };
+        let raw = &after[..close];
+        let inner = raw.trim().trim_matches(['"', '\'']);
+        if let Some(url) = resolved_image_url(inner, inline) {
+            out.push('"');
+            out.push_str(&url);
+            out.push('"');
+        } else {
+            out.push_str(raw);
+        }
+        out.push(')');
+        rest = &after[close + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Parse raw attribute text into `(name, value, has_value)`, decoding
+/// character references in values. Names are lowercased.
+fn parse_tag_attrs(attrs: &str) -> Vec<(String, String, bool)> {
+    let b = attrs.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        while i < b.len() && (b[i].is_ascii_whitespace() || b[i] == b'/') {
+            i += 1;
+        }
+        if i >= b.len() {
+            break;
+        }
+        let ks = i;
+        while i < b.len() && !b[i].is_ascii_whitespace() && b[i] != b'=' && b[i] != b'/' {
+            i += 1;
+        }
+        if ks == i {
+            i += 1;
+            continue;
+        }
+        let key = attrs[ks..i].to_ascii_lowercase();
+        while i < b.len() && b[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let mut value = String::new();
+        let mut has_value = false;
+        if i < b.len() && b[i] == b'=' {
+            has_value = true;
+            i += 1;
+            while i < b.len() && b[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < b.len() && (b[i] == b'"' || b[i] == b'\'') {
+                let q = b[i];
+                let vs = i + 1;
+                i = vs;
+                while i < b.len() && b[i] != q {
+                    i += 1;
+                }
+                value = decode_entities(&attrs[vs..i.min(b.len())]);
+                i += 1;
+            } else {
+                let vs = i;
+                while i < b.len() && !b[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                value = decode_entities(&attrs[vs..i]);
+            }
+        }
+        out.push((key, value, has_value));
+    }
+    out
+}
+
+/// Emit one sanitized attribute for the embedded HTML renderer.
+fn web_attr(name: &str, value: &str, has_value: bool, inline: &InlineImages) -> String {
+    if name.starts_with("on")
+        || matches!(
+            name,
+            "srcdoc" | "srcset" | "ping" | "formaction" | "nonce" | "integrity"
+        )
+    {
+        return String::new();
+    }
+    if name == "href" || name == "xlink:href" {
+        let lower = value.trim().to_ascii_lowercase();
+        let ok = lower.starts_with("https://")
+            || lower.starts_with("http://")
+            || lower.starts_with("mailto:")
+            || lower.starts_with("tel:")
+            || lower.starts_with("sms:")
+            || lower.starts_with("webcal://")
+            || lower.starts_with('#');
+        if !ok {
+            return String::new();
+        }
+        if name == "xlink:href" {
+            return String::new();
+        }
+    }
+    if name == "target" && value.eq_ignore_ascii_case("_blank") {
+        return String::new();
+    }
+    let value = if name == "style" {
+        rewrite_css_urls(value, inline)
+    } else if name == "background" {
+        resolved_image_url(value, inline).unwrap_or_else(|| value.to_string())
+    } else {
+        value.to_string()
+    };
+    if has_value {
+        format!(" {name}=\"{}\"", escape(&value))
+    } else {
+        format!(" {name}")
+    }
+}
+
+/// Render one `<img>` for the embedded renderer, preserving its classes,
+/// styles and dimensions while inlining cid:/remote bytes.
+fn web_image(attrs: &str, inline: &InlineImages) -> String {
+    if is_tracking_pixel(attrs) {
+        return String::new();
+    }
+    let parsed = parse_tag_attrs(attrs);
+    let src = parsed
+        .iter()
+        .find(|(k, _, _)| k == "src")
+        .map(|(_, v, _)| v.as_str())
+        .unwrap_or("");
+    let alt = parsed
+        .iter()
+        .find(|(k, _, _)| k == "alt")
+        .map(|(_, v, _)| v.trim().to_string())
+        .unwrap_or_default();
+    let Some(url) = resolved_image_url(src, inline) else {
+        if alt.is_empty() {
+            return String::new();
+        }
+        return format!(
+            "<span class=\"bya-blocked-image\" style=\"display:inline-block;padding:1px 5px;border:1px solid #c8c8c8;border-radius:4px;color:#666;font-size:12px;\">[{}]</span>",
+            escape(&alt)
+        );
+    };
+    let mut out = String::from("<img");
+    let mut has_src = false;
+    for (name, value, has_value) in parsed {
+        if name == "src" {
+            out.push_str(&format!(" src=\"{}\"", escape(&url)));
+            has_src = true;
+            continue;
+        }
+        out.push_str(&web_attr(&name, &value, has_value, inline));
+    }
+    if !has_src {
+        out.push_str(&format!(" src=\"{}\"", escape(&url)));
+    }
+    out.push('>');
+    out
+}
+
+/// Build a complete standalone HTML document that keeps the sender's
+/// styling and layout (tables, inline CSS, `<style>` blocks) for a real
+/// browser engine (WKWebView). Remote bytes the app did not load are
+/// replaced with alt placeholders; a strict CSP keeps the view offline.
+pub fn display_html_web(html: &str, inline: &InlineImages) -> String {
+    const DROP_TREE: [&str; 12] = [
+        "script",
+        "iframe",
+        "frame",
+        "frameset",
+        "object",
+        "embed",
+        "applet",
+        "title",
+        "template",
+        "base",
+        "link",
+        "meta",
+    ];
+    const DROP_TAG: [&str; 10] = [
+        "form", "input", "button", "select", "option", "textarea", "video", "audio", "source",
+        "track",
+    ];
+    let tokens = tokenize(html);
+    let mut body = String::with_capacity(html.len() + 1024);
+    let mut body_attrs_out = String::new();
+    let mut skip: Option<(String, usize)> = None;
+    let mut in_style = false;
+    for tok in &tokens {
+        if let Some((skip_name, depth)) = skip.as_mut() {
+            if let Token::Tag {
+                name,
+                closing,
+                self_closing,
+                ..
+            } = tok
+            {
+                if name == skip_name {
+                    if *closing {
+                        *depth = depth.saturating_sub(1);
+                        if *depth == 0 {
+                            skip = None;
+                        }
+                    } else if !*self_closing {
+                        *depth += 1;
+                    }
+                }
+            }
+            continue;
+        }
+        match tok {
+            Token::Other(_) => {}
+            Token::Text(t) => {
+                if in_style {
+                    body.push_str(&rewrite_css_urls(t, inline));
+                } else {
+                    body.push_str(t);
+                }
+            }
+            Token::Tag {
+                name,
+                closing,
+                self_closing,
+                attrs,
+                ..
+            } => {
+                let name = name.as_str();
+                if name == "style" && !*closing {
+                    in_style = true;
+                    body.push_str("<style>");
+                    continue;
+                }
+                if name == "style" && *closing {
+                    in_style = false;
+                    body.push_str("</style>");
+                    continue;
+                }
+                if DROP_TREE.contains(&name) {
+                    if !*closing && !*self_closing && !bya_mime::html::is_void(name) {
+                        skip = Some((name.to_string(), 1));
+                    }
+                    continue;
+                }
+                if name == "body" && !*closing {
+                    for (k, v, hv) in parse_tag_attrs(attrs) {
+                        body_attrs_out.push_str(&web_attr(&k, &v, hv, inline));
+                    }
+                    continue;
+                }
+                if DROP_TAG.contains(&name) || matches!(name, "html" | "head" | "body") {
+                    continue;
+                }
+                if *closing {
+                    if !bya_mime::html::is_void(name) {
+                        body.push_str(&format!("</{name}>"));
+                    }
+                    continue;
+                }
+                if name == "img" {
+                    body.push_str(&web_image(attrs, inline));
+                    continue;
+                }
+                body.push('<');
+                body.push_str(name);
+                for (k, v, hv) in parse_tag_attrs(attrs) {
+                    body.push_str(&web_attr(&k, &v, hv, inline));
+                }
+                body.push('>');
+            }
+        }
+    }
+    format!(
+        "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><meta name=\"color-scheme\" content=\"light\"><meta http-equiv=\"Content-Security-Policy\" content=\"{WEB_CSP}\"><style>{WEB_BASE_CSS}</style></head><body{body_attrs_out}>{body}</body></html>"
+    )
+}
+
 fn is_block_tag(name: &str) -> bool {
     matches!(
         name,
@@ -806,6 +1147,48 @@ mod tests {
             urls,
             vec!["https://a.example/p?q=1&r=2", "mailto:me@x.example"]
         );
+    }
+
+    #[test]
+    fn web_document_keeps_css_tables_and_blocks_network() {
+        let html = r##"<!DOCTYPE html><html><head><title>Zap</title>
+            <style>.hero{background:url(https://cdn.example/hero.jpg) center/cover;color:#fff}</style>
+            <script>alert(1)</script></head>
+            <body style="margin:0;background:#f4f4f4" onload="evil()">
+            <table width="600" role="presentation" cellpadding="0" style="border:1px solid #ddd">
+              <tr><td bgcolor="#ff6600" style="padding:12px"><a href="https://zap.example/x?a=1&amp;b=2" target="_blank" onclick="evil()">
+                <img src="cid:logo@x" alt="Zap" width="120" style="display:block"></a>
+                <img src="https://cdn.example/photo.jpg" alt="Foto" class="pic">
+                <img src="https://t.example/o.gif" width="1" height="1">
+              </td></tr>
+            </table><iframe src="https://evil.example"></iframe></body></html>"##;
+        let mut inline = InlineImages::new();
+        inline.insert("logo@x".into(), ("image/png".into(), vec![1, 2, 3]));
+        inline.insert(
+            "https://cdn.example/hero.jpg".into(),
+            ("image/jpeg".into(), vec![4, 5]),
+        );
+        let out = display_html_web(html, &inline);
+        assert!(out.starts_with("<!DOCTYPE html>"), "{out}");
+        assert!(out.contains("Content-Security-Policy"), "{out}");
+        assert!(!out.contains("alert(1)") && !out.contains("evil()"), "{out}");
+        assert!(!out.contains("t.example") && !out.contains("iframe"), "{out}");
+        assert!(!out.contains("target=\"_blank\"") && !out.contains("onload"), "{out}");
+        assert!(
+            out.contains("style=\"margin:0;background:#f4f4f4\""),
+            "{out}"
+        );
+        assert!(out.contains("<table width=\"600\" role=\"presentation\" cellpadding=\"0\""), "{out}");
+        assert!(out.contains("bgcolor=\"#ff6600\""), "{out}");
+        assert!(out.contains("href=\"https://zap.example/x?a=1&amp;b=2\""), "{out}");
+        assert!(out.contains("src=\"data:image/png;base64,AQID\""), "{out}");
+        assert!(out.contains("[Foto]"), "{out}");
+        assert!(
+            out.contains("url(\"data:image/jpeg;base64,BAU=\")"),
+            "{out}"
+        );
+        // Sender <style> survives.
+        assert!(out.contains(".hero{"), "{out}");
     }
 
     #[test]
