@@ -1296,6 +1296,122 @@ mod tests {
     }
 
     #[test]
+    fn watch_imap_reports_active_and_update_events() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut writer = stream.try_clone().unwrap();
+            let mut reader = BufReader::new(stream);
+            writer
+                .write_all(b"* OK [CAPABILITY IMAP4rev1 IDLE] ready\r\n")
+                .unwrap();
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).unwrap() == 0 {
+                    break;
+                }
+                let (tag, rest) = line.trim_end().split_once(' ').unwrap();
+                let cmd = rest.split_whitespace().next().unwrap_or("").to_ascii_uppercase();
+                match cmd.as_str() {
+                    "CAPABILITY" => {
+                        writer
+                            .write_all(
+                                format!(
+                                    "* CAPABILITY IMAP4rev1 IDLE\r\n{tag} OK CAPABILITY completed\r\n"
+                                )
+                                .as_bytes(),
+                            )
+                            .unwrap();
+                    }
+                    "LOGIN" => {
+                        writer
+                            .write_all(format!("{tag} OK LOGIN completed\r\n").as_bytes())
+                            .unwrap();
+                    }
+                    "SELECT" => {
+                        writer
+                            .write_all(
+                                format!(
+                                    "* 0 EXISTS\r\n* 0 RECENT\r\n* OK [UIDVALIDITY 1] UIDs valid\r\n{tag} OK [READ-WRITE] SELECT completed\r\n"
+                                )
+                                .as_bytes(),
+                            )
+                            .unwrap();
+                    }
+                    "IDLE" => {
+                        writer.write_all(b"+ idling\r\n").unwrap();
+                        std::thread::sleep(Duration::from_millis(100));
+                        writer.write_all(b"* 1 EXISTS\r\n").unwrap();
+                        let mut done = String::new();
+                        reader.read_line(&mut done).unwrap();
+                        assert!(done.trim().eq_ignore_ascii_case("DONE"));
+                        writer
+                            .write_all(format!("{tag} OK IDLE terminated\r\n").as_bytes())
+                            .unwrap();
+                    }
+                    "LOGOUT" => {
+                        writer
+                            .write_all(format!("* BYE bye\r\n{tag} OK LOGOUT completed\r\n").as_bytes())
+                            .unwrap();
+                        break;
+                    }
+                    _ => {
+                        writer
+                            .write_all(format!("{tag} OK completed\r\n").as_bytes())
+                            .unwrap();
+                    }
+                }
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("bya-idle-watch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let env_key = format!("BYA_IDLE_TEST_PW_{}", std::process::id());
+        std::env::set_var(&env_key, "secret");
+        let profile = Profile {
+            accounts: vec![Account {
+                id: "idle-test".into(),
+                name: "IDLE Test".into(),
+                email: "ana@test".into(),
+                imap: Some(ServerConfig {
+                    host: "127.0.0.1".into(),
+                    port,
+                    security: Security::Plain,
+                    username: "ana@test".into(),
+                    password_env: Some(env_key),
+                    password_keychain: None,
+                    oauth: None,
+                }),
+                pop3: None,
+                smtp: None,
+                signature: None,
+                sync_exclude_folders: Vec::new(),
+            }],
+        };
+        let (tx, rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let dir_bg = dir.clone();
+        let watcher = std::thread::spawn(move || watch_imap(&dir_bg, &profile, tx, stop_bg));
+
+        let first = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(first, IdleEvent::Active("idle-test".into()));
+        let second = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(second, IdleEvent::Update("idle-test".into()));
+        stop.store(true, Ordering::Relaxed);
+        watcher.join().unwrap();
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn new_mail_folder_excludes_non_inbox_specials() {
         assert!(is_new_mail_folder("acct/Inbox"));
         assert!(is_new_mail_folder("acct/Work"));
